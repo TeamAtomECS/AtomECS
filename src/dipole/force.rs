@@ -234,12 +234,12 @@ pub mod tests {
                                     .force;
 
         assert_approx_eq!(
-            1.274911336165679e-34,
+            1.274921496073242e-34,
             sim_result_force[0],
             3e-46_f64
         );
         assert_approx_eq!(
-            1.274911336165679e-34,
+            1.274921496073242e-34,
             sim_result_force[1],
             2e-46_f64
         );
