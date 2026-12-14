@@ -3,7 +3,12 @@
 use bevy::prelude::*;
 use nalgebra::{Matrix3, Vector3};
 
-use crate::{initiate::NewlyCreated, integrator::AtomECSBatchStrategy};
+use crate::{
+    gravity::apply_gravitational_forces,
+    initiate::NewlyCreated,
+    integrator::AtomECSBatchStrategy,
+    schedule::{configure_simulation_sets, SimulationSet},
+};
 
 pub mod analytic;
 pub mod force;
@@ -95,7 +100,7 @@ pub fn calculate_magnetic_field_magnitude(
 }
 
 /// Calculates the gradient of the magnitude of the magnetic field.
-fn calculate_magnetic_field_magnitude_gradient(
+pub(crate) fn calculate_magnetic_field_magnitude_gradient(
     mut query: Query<&mut MagneticFieldSampler>,
     batch_strategy: Res<AtomECSBatchStrategy>,
 ) {
@@ -139,26 +144,36 @@ impl Plugin for MagneticsPlugin {
     fn build(&self, app: &mut App) {
         //add_magnetics_systems_to_dispatch(&mut builder.dispatcher_builder, &[]);
 
+        configure_simulation_sets(app);
         app.add_systems(Update,
             (
-                clear_magnetic_field_sampler.before(MagneticSystemsSet::SampleFields),
-                analytic::calculate_field_contributions::<quadrupole::QuadrupoleField3D>
+                top::rotate_uniform_fields.in_set(SimulationSet::Ramp),
+                clear_magnetic_field_sampler
+                    .in_set(SimulationSet::SampleFields)
+                    .before(MagneticSystemsSet::SampleFields),
+                // These all write to the sampler so cannot overlap. Chain them, so that rounding is reproducible.
+                (
+                    analytic::calculate_field_contributions::<quadrupole::QuadrupoleField3D>,
+                    analytic::calculate_field_contributions::<quadrupole::QuadrupoleField2D>,
+                    analytic::calculate_field_contributions::<uniform::UniformMagneticField>,
+                    grid::sample_magnetic_grids,
+                )
+                    .chain()
                     .in_set(MagneticSystemsSet::SampleFields),
-                analytic::calculate_field_contributions::<quadrupole::QuadrupoleField2D>
-                    .in_set(MagneticSystemsSet::SampleFields),
-                analytic::calculate_field_contributions::<uniform::UniformMagneticField>
-                    .in_set(MagneticSystemsSet::SampleFields),
-                top::rotate_uniform_fields.in_set(MagneticSystemsSet::SampleFields),
-                grid::sample_magnetic_grids.in_set(MagneticSystemsSet::SampleFields),
-                calculate_magnetic_field_magnitude.after(MagneticSystemsSet::SampleFields),
+                calculate_magnetic_field_magnitude
+                    .in_set(SimulationSet::SampleFields)
+                    .after(MagneticSystemsSet::SampleFields),
                 calculate_magnetic_field_magnitude_gradient
+                    .in_set(SimulationSet::SampleFields)
                     .after(calculate_magnetic_field_magnitude),
-                force::apply_magnetic_forces.after(calculate_magnetic_field_magnitude_gradient),
+                force::apply_magnetic_forces
+                    .in_set(SimulationSet::Forces)
+                    .after(apply_gravitational_forces),
             )
                 .in_set(MagneticSystemsSet::Set),
         );
         app.add_systems(
-            PreUpdate,
+            Update,
             attach_field_samplers_to_new_atoms
                 .in_set(crate::initiate::InitiateSet::AttachToNewlyCreated),
         );

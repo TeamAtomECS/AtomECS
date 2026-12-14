@@ -10,6 +10,7 @@
 use crate::atom::Position;
 use crate::initiate::NewlyCreated;
 use crate::integrator::AtomECSBatchStrategy;
+use crate::schedule::{configure_simulation_sets, SimulationSet};
 use crate::shapes::{Cuboid, Cylinder, Sphere, Volume};
 use bevy::prelude::*;
 
@@ -105,7 +106,8 @@ fn delete_failed_region_tests(
     for (entity, test) in query.iter() {
         match test.result {
             Result::Reject | Result::Failed => {
-                commands.entity(entity).despawn();
+                // The atom may also be `ToBeDestroyed`, and despawned already.
+                commands.entity(entity).try_despawn();
             }
             _ => (),
         }
@@ -138,18 +140,29 @@ pub enum SimRegionSet {
 pub struct SimulationRegionPlugin;
 impl Plugin for SimulationRegionPlugin {
     fn build(&self, app: &mut App) {
+        configure_simulation_sets(app);
+        app.configure_sets(
+            Update,
+            SimRegionSet::RegionTestVolume
+                // The result does not depend on the order in which volumes are tested.
+                .ambiguous_with(SimRegionSet::RegionTestVolume),
+        );
         app.add_systems(Update, 
             (
                 clear_region_tests.before(SimRegionSet::RegionTestVolume),
                 perform_region_tests::<Sphere>.in_set(SimRegionSet::RegionTestVolume),
                 perform_region_tests::<Cuboid>.in_set(SimRegionSet::RegionTestVolume),
                 perform_region_tests::<Cylinder>.in_set(SimRegionSet::RegionTestVolume),
-                delete_failed_region_tests.after(SimRegionSet::RegionTestVolume),
+                delete_failed_region_tests
+                    .after(SimRegionSet::RegionTestVolume)
+                    .in_set(SimulationSet::Cleanup),
             )
+                // Only positions are needed, so the tests may overlap with the calculation of forces.
+                .after(SimulationSet::Initialise)
                 .in_set(SimRegionSet::Set),
         );
         app.add_systems(
-            PreUpdate,
+            Update,
             attach_region_tests_to_newly_created
                 .in_set(crate::initiate::InitiateSet::AttachToNewlyCreated),
         );

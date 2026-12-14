@@ -2,7 +2,8 @@
 
 use crate::atom::*;
 use crate::constant;
-use crate::initiate::NewlyCreated;
+use crate::initiate::{InitiateSet, NewlyCreated};
+use crate::schedule::configure_simulation_sets;
 use bevy::ecs::batching::BatchingStrategy;
 use bevy::prelude::*;
 use nalgebra::Vector3;
@@ -116,22 +117,16 @@ impl Plugin for IntegrationPlugin {
         app.world_mut().insert_resource(AtomECSBatchStrategy::default());
         app.world_mut().insert_resource(Step::default());
         app.world_mut().insert_resource(Timestep::default());
-        // By default, systems are added to CoreSet::Update. We want our integrator to sandwich either side of these.
-
-        app.configure_sets(PreUpdate,
-            IntegrationSet::BeginIntegration,
-        );
-        app.configure_sets(PostUpdate,
-            IntegrationSet::EndIntegration,
-        );
-        app.add_systems(PreUpdate, velocity_verlet_integrate_position.in_set(IntegrationSet::BeginIntegration));
-        app.add_systems(PreUpdate, 
+        // The two halves of the integrator sandwich the systems which add to `Force`, see `SimulationSet::Forces`.
+        configure_simulation_sets(app);
+        app.add_systems(Update, (
+            velocity_verlet_integrate_position.in_set(IntegrationSet::BeginIntegration),
             clear_force
                 .in_set(IntegrationSet::BeginIntegration)
                 .after(velocity_verlet_integrate_position),
-        );
-        app.add_systems(PreUpdate, add_old_force_to_new_atoms.in_set(IntegrationSet::BeginIntegration));
-        app.add_systems(PostUpdate, velocity_verlet_integrate_velocity.in_set(IntegrationSet::EndIntegration));
+            add_old_force_to_new_atoms.in_set(InitiateSet::AttachToNewlyCreated),
+            velocity_verlet_integrate_velocity.in_set(IntegrationSet::EndIntegration),
+        ));
     }
 }
 
@@ -167,7 +162,7 @@ pub mod tests {
             }
         }
 
-        app.add_systems(Update, set_force_for_testing);
+        app.add_systems(Update, set_force_for_testing.in_set(crate::schedule::SimulationSet::Forces));
 
         // create a particle with known force and mass
         let force = get_force_for_test();

@@ -3,6 +3,7 @@
 use crate::atom::{Force, Mass};
 use crate::constant;
 use crate::integrator::AtomECSBatchStrategy;
+use crate::schedule::{configure_simulation_sets, SimulationSet};
 use bevy::prelude::*;
 use nalgebra::Vector3;
 
@@ -14,7 +15,7 @@ pub struct GravityConfiguration {
 }
 
 
-fn apply_gravitational_forces(
+pub(crate) fn apply_gravitational_forces(
     batch_strategy: Res<AtomECSBatchStrategy>,
     config: Res<GravityConfiguration>,
     mut query: Query<(&mut Force, &Mass)>,
@@ -37,7 +38,8 @@ pub struct GravityPlugin;
 impl Plugin for GravityPlugin {
     fn build(&self, app: &mut App) {
         app.world_mut().insert_resource(GravityConfiguration::default());
-        app.add_systems(Update, apply_gravitational_forces);
+        configure_simulation_sets(app);
+        app.add_systems(Update, apply_gravitational_forces.in_set(SimulationSet::Forces));
     }
 }
 

@@ -6,7 +6,9 @@ use crate::{constant};
 use crate::laser::index::LaserIndex;
 use crate::integrator::AtomECSBatchStrategy;
 use crate::dipole::force::apply_dipole_force_system;
-use crate::laser::LaserSystemsSet;
+use crate::gravity::apply_gravitational_forces;
+use crate::magnetic::force::apply_magnetic_forces;
+use crate::schedule::{configure_simulation_sets, SimulationSet};
 
 use serde::{Deserialize, Serialize};
 use bevy::prelude::*;
@@ -85,11 +87,16 @@ pub fn attach_index_to_dipole_light_system(
 pub struct DipolePlugin<const N : usize>;
 impl<const N: usize> Plugin for DipolePlugin<N> {
     fn build(&self, app: &mut App) {
+        configure_simulation_sets(app);
         app
-            .add_systems(Update, apply_dipole_force_system::<N>.after(LaserSystemsSet::Set));
+            .add_systems(Update, apply_dipole_force_system::<N>
+                .in_set(SimulationSet::Forces)
+                // Add forces in a fixed order, so that rounding is reproducible.
+                .after(apply_gravitational_forces)
+                .after(apply_magnetic_forces));
         app
             .add_systems(Update, 
                 attach_index_to_dipole_light_system
-                .before(LaserSystemsSet::IndexLasers)); 
+                .in_set(SimulationSet::Initialise)); 
     }
 }

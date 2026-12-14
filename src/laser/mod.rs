@@ -7,6 +7,7 @@ pub mod intensity;
 pub mod intensity_gradient;
 
 use crate::initiate::NewlyCreated;
+use crate::schedule::configure_simulation_sets;
 use bevy::prelude::*;
 
 pub const DEFAULT_BEAM_LIMIT: usize = 16;
@@ -47,6 +48,7 @@ pub struct RequiresIntensityGradientCalculation;
 pub struct LaserPlugin<const N: usize>;
 impl<const N: usize> Plugin for LaserPlugin<N> {
     fn build(&self, app: &mut App) {
+        configure_simulation_sets(app);
         app.add_systems(Update,
             (
                 index::index_lasers
@@ -65,7 +67,7 @@ impl<const N: usize> Plugin for LaserPlugin<N> {
                 .in_set(LaserSystemsSet::Set),
         );
         app.add_systems(
-            PreUpdate,
+            Update,
             attach_laser_components_to_newly_created_atoms::<N>
                 .in_set(crate::initiate::InitiateSet::AttachToNewlyCreated),
         );

@@ -6,6 +6,7 @@ use crate::atom::Position;
 pub struct Scale(pub f64);
 
 // Copy atom positions into entity transform positions for rendering purposes.
+// Add it to `SimulationSet::Output`, or to the `PostUpdate` schedule.
 pub fn copy_positions(mut query: Query<(&Position, &mut Transform)>, scale: Res<Scale>) {
     query
         .par_iter_mut()
