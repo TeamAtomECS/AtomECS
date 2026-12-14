@@ -220,15 +220,25 @@ mod tests {
     use crate::laser::gaussian::GaussianBeam;
     use crate::laser::LaserPlugin;
     use crate::laser_cooling::LaserCoolingPlugin;
+    use crate::magnetic::analytic::{AnalyticField, AnalyticFieldPlugin};
     use crate::magnetic::top::UniformFieldRotator;
     use crate::output::file::{FileOutputPlugin, Text};
     use crate::ramp::RampPlugin;
     use crate::simulation::SimulationBuilder;
     use crate::species::{Rubidium87_780D2, Strontium88, Strontium88_461};
     use bevy::ecs::schedule::{LogLevel, ScheduleBuildSettings};
+    use nalgebra::Vector3;
     use std::any::TypeId;
 
     const N: usize = 6;
+
+    #[derive(Component)]
+    struct UserField<const ID: usize>;
+    impl<const ID: usize> AnalyticField for UserField<ID> {
+        fn get_field(&self, _origin: Vector3<f64>, _field_point: Vector3<f64>) -> Vector3<f64> {
+            Vector3::zeros()
+        }
+    }
 
     /// A simulation with (nearly) all plugins, except for collisions.
     fn build_simulation() -> App {
@@ -272,6 +282,8 @@ mod tests {
     fn test_no_ambiguous_systems() {
         let mut app = build_simulation();
         add_collisions(&mut app);
+        app.add_plugins(AnalyticFieldPlugin::<UserField<0>, 10_000>::default());
+        app.add_plugins(AnalyticFieldPlugin::<UserField<1>, 10_000>::default());
         let path = std::env::temp_dir().join(format!("atomecs_ambiguity_{}", std::process::id()));
         app.add_plugins(FileOutputPlugin::<crate::atom::Velocity, Text>::new(
             path.to_str().unwrap().to_string(),
@@ -352,7 +364,7 @@ mod tests {
             .spawn((
                 Position::default(),
                 Velocity {
-                    vel: nalgebra::Vector3::zeros(),
+                    vel: Vector3::zeros(),
                 },
                 Force::default(),
                 OldForce::default(),

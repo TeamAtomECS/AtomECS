@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 /// The grid is ordered as a linear array, with elements ordered in priority z,y,x;
 /// items with dz=1 are adjacent in memory.
 ///
+/// Grids do not contribute to the gradient of the field, so atoms feel no magnetic dipole force from them.
+///
 /// # Fields
 ///
 /// `extent_spatial`: Size of the grid, in units of m.

@@ -138,11 +138,14 @@ pub enum MagneticSystemsSet {
 
 /// A plugin responsible for calculating magnetic fields.
 ///
-/// See the [crate::magnetics] module for more information.
+/// See the [crate::magnetic] module for more information. To add your own type of field, see [analytic::AnalyticFieldPlugin].
 pub struct MagneticsPlugin;
 impl Plugin for MagneticsPlugin {
     fn build(&self, app: &mut App) {
         //add_magnetics_systems_to_dispatch(&mut builder.dispatcher_builder, &[]);
+
+        // These fields know their exact gradients.
+        const NO_STEP: u32 = 0;
 
         configure_simulation_sets(app);
         app.add_systems(Update,
@@ -153,9 +156,9 @@ impl Plugin for MagneticsPlugin {
                     .before(MagneticSystemsSet::SampleFields),
                 // These all write to the sampler so cannot overlap. Chain them, so that rounding is reproducible.
                 (
-                    analytic::calculate_field_contributions::<quadrupole::QuadrupoleField3D>,
-                    analytic::calculate_field_contributions::<quadrupole::QuadrupoleField2D>,
-                    analytic::calculate_field_contributions::<uniform::UniformMagneticField>,
+                    analytic::calculate_field_contributions::<quadrupole::QuadrupoleField3D, NO_STEP>,
+                    analytic::calculate_field_contributions::<quadrupole::QuadrupoleField2D, NO_STEP>,
+                    analytic::calculate_field_contributions::<uniform::UniformMagneticField, NO_STEP>,
                     grid::sample_magnetic_grids,
                 )
                     .chain()
