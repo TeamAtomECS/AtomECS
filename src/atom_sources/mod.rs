@@ -17,6 +17,7 @@ use rand::Rng;
 use std::marker::PhantomData;
 
 use self::species::AtomCreator;
+use crate::schedule::{configure_simulation_sets, SimulationSet};
 
 #[derive(Resource)]
 pub struct VelocityCap {
@@ -42,28 +43,37 @@ pub struct AtomSourcePlugin<T>(PhantomData<T>) where T : AtomCreator;
 
 impl<T> Plugin for AtomSourcePlugin<T> where T : AtomCreator + 'static {
     fn build(&self, app: &mut App) {
+        configure_simulation_sets(app);
+        // The create systems need the results of these, so add them before the sync point of `Initialise`.
+        app.add_systems(
+            Update,
+            (
+                precalc::precalculate_for_species_system::<oven::Oven<T>>,
+                precalc::precalculate_for_species_system::<surface::SurfaceSource<T>>,
+                gaussian::precalculate_for_gaussian_source_system::<T>,
+            )
+                .chain_ignore_deferred()
+                .in_set(SimulationSet::Initialise),
+        );
+        // None of these need to see new atoms or other changes made by commands, so avoid sync points.
         app.add_systems(
             Update,
             (
                 emit::emit_number_per_frame_system,
-                emit::emit_fixed_rate_system.after(emit::emit_number_per_frame_system),
-                precalc::precalculate_for_species_system::<oven::Oven<T>>,
-                precalc::precalculate_for_species_system::<surface::SurfaceSource<T>>,
-                gaussian::precalculate_for_gaussian_source_system::<T>,
+                emit::emit_fixed_rate_system
+                    .after_ignore_deferred(emit::emit_number_per_frame_system),
                 oven::oven_create_atoms_system::<T>
-                    .after(emit::emit_number_per_frame_system)
-                    .after(precalc::precalculate_for_species_system::<oven::Oven<T>>),
+                    .after_ignore_deferred(emit::emit_fixed_rate_system),
                 surface::create_atoms_on_surface_system::<T>
-                    .after(emit::emit_number_per_frame_system)
-                    .after(precalc::precalculate_for_species_system::<surface::SurfaceSource<T>>),
+                    .after_ignore_deferred(emit::emit_fixed_rate_system),
                 gaussian::gaussian_create_atoms_system::<T>
-                    .after(emit::emit_number_per_frame_system)
-                    .after(gaussian::precalculate_for_gaussian_source_system::<T>),
+                    .after_ignore_deferred(emit::emit_fixed_rate_system),
                 emit::emit_once_system
-                    .after(oven::oven_create_atoms_system::<T>)
-                    .after(surface::create_atoms_on_surface_system::<T>)
-                    .after(gaussian::gaussian_create_atoms_system::<T>)
-            ),
+                    .after_ignore_deferred(oven::oven_create_atoms_system::<T>)
+                    .after_ignore_deferred(surface::create_atoms_on_surface_system::<T>)
+                    .after_ignore_deferred(gaussian::gaussian_create_atoms_system::<T>)
+            )
+                .in_set(SimulationSet::Create),
         );
     }
 }

@@ -283,6 +283,7 @@ dependencies = [
  "criterion",
  "csv",
  "hashbrown 0.12.3",
+ "indexmap",
  "multimap",
  "nalgebra",
  "rand 0.9.1",

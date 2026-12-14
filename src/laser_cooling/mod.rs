@@ -2,6 +2,7 @@
 
 use crate::initiate::NewlyCreated;
 use crate::ramp::Lerp;
+use crate::schedule::{configure_simulation_sets, SimulationSet};
 use crate::{constant, laser::LaserPlugin};
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -149,6 +150,14 @@ pub enum LaserCoolingSystemsSet {
     TwoLevelPopulationRequirements,
 }
 
+/// Systems which run once for each cooled species.
+#[derive(PartialEq, Clone, Hash, Debug, Eq, SystemSet)]
+enum SpeciesSet {
+    DopplerShifts,
+    Masks,
+    Forces,
+}
+
 /// This plugin performs simulations of laser cooling using a two-level rate equation approach.
 ///
 /// For more information see [crate::laser_cooling].
@@ -170,48 +179,75 @@ where
         if !app.is_plugin_added::<LaserPlugin<N>>() {
             panic!("This plugin requires a LaserPlugin<N> to be added to the app first.");
         }
+        configure_simulation_sets(app);
+        app.configure_sets(
+            Update,
+            (
+                // Each species adds these systems again, and they write the same values every time.
+                SpeciesSet::DopplerShifts.ambiguous_with(SpeciesSet::DopplerShifts),
+                SpeciesSet::Masks.ambiguous_with(SpeciesSet::Masks),
+                // An atom has only one species, so the order in which species add forces is irrelevant.
+                SpeciesSet::Forces.ambiguous_with(SpeciesSet::Forces),
+            ),
+        );
         app.add_systems(
-            PreUpdate,
+            Update,
             (
                 attach_components_to_newly_created_atoms::<N, T>,
                 zeeman::attach_zeeman_shift_samplers_to_newly_created_atoms::<T>,
             )
                 .in_set(crate::initiate::InitiateSet::AttachToNewlyCreated),
         );
-        // Configure cooling lasers in PreUpdate, so they carry `RequiresIntensityCalculation` and
-        // `LaserIndex` before the Update systems that sample laser intensity read them.
-        app.add_systems(PreUpdate, attach_components_to_cooling_lasers);
+        // Configure cooling lasers in `Initialise`, so they carry `RequiresIntensityCalculation` and
+        // `LaserIndex` before the systems that sample laser intensity read them.
+        app.add_systems(
+            Update,
+            attach_components_to_cooling_lasers.in_set(SimulationSet::Initialise),
+        );
         app.add_systems(Update,
             (
                 sampler_masks::populate_cooling_light_masks::<N>
+                    .in_set(SimulationSet::SampleLasers)
+                    .in_set(SpeciesSet::Masks)
                     .in_set(LaserCoolingSystemsSet::TwoLevelPopulationRequirements)
                     .after(crate::laser::LaserSystemsSet::IndexLasers),
                 doppler::calculate_doppler_shift::<N>
+                    .in_set(SimulationSet::SampleLasers)
+                    .in_set(SpeciesSet::DopplerShifts)
                     .in_set(LaserCoolingSystemsSet::DetuningRequirements)
                     .after(crate::laser::LaserSystemsSet::IndexLasers),
                 zeeman::calculate_zeeman_shift::<T>
+                    .in_set(SimulationSet::SampleFields)
                     .in_set(LaserCoolingSystemsSet::DetuningRequirements)
-                    .after(crate::magnetic::calculate_magnetic_field_magnitude),
-                sampler::calculate_laser_detuning::<N, T>
-                    .after(LaserCoolingSystemsSet::DetuningRequirements),
-                rate::calculate_rate_coefficients::<N, T>
-                    .in_set(LaserCoolingSystemsSet::TwoLevelPopulationRequirements)
-                    .after(sampler::calculate_laser_detuning::<N, T>)
-                    // Rate reads `LaserIntensitySamplers`, so it must run after intensity sampling.
-                    .after(crate::laser::LaserSystemsSet::Set),
-                twolevel::calculate_two_level_population::<N, T>
-                    .after(LaserCoolingSystemsSet::TwoLevelPopulationRequirements),
-                photons_scattered::calculate_mean_total_photons_scattered::<T>
-                    .after(twolevel::calculate_two_level_population::<N, T>),
-                photons_scattered::calculate_expected_photons_scattered::<N, T>
-                    .after(photons_scattered::calculate_mean_total_photons_scattered::<T>),
-                photons_scattered::calculate_actual_photons_scattered::<N, T>
-                    .after(photons_scattered::calculate_expected_photons_scattered::<N, T>),
-                force::calculate_absorption_forces::<N, T>
-                    .after(photons_scattered::calculate_actual_photons_scattered::<N, T>),
-                force::calculate_emission_forces::<N, T>
-                    .after(force::calculate_absorption_forces::<N, T>),
-                repump::make_atoms_dark::<T>.after(force::calculate_absorption_forces::<N, T>),
+                    .after(crate::magnetic::calculate_magnetic_field_magnitude_gradient),
+                (
+                    sampler::calculate_laser_detuning::<N, T>,
+                    rate::calculate_rate_coefficients::<N, T>
+                        .in_set(LaserCoolingSystemsSet::TwoLevelPopulationRequirements),
+                    twolevel::calculate_two_level_population::<N, T>,
+                    photons_scattered::calculate_mean_total_photons_scattered::<T>,
+                    photons_scattered::calculate_expected_photons_scattered::<N, T>,
+                    photons_scattered::calculate_actual_photons_scattered::<N, T>,
+                )
+                    .chain()
+                    .in_set(SimulationSet::Scatter),
+                (
+                    force::calculate_absorption_forces::<N, T>,
+                    force::calculate_emission_forces::<N, T>,
+                )
+                    .chain()
+                    .in_set(SimulationSet::Forces)
+                    .in_set(SpeciesSet::Forces)
+                    .after(SimulationSet::Scatter)
+                    // Add forces in a fixed order, so that rounding is reproducible.
+                    .after(crate::gravity::apply_gravitational_forces)
+                    .after(crate::magnetic::force::apply_magnetic_forces)
+                    .after(crate::dipole::force::apply_dipole_force_system::<N>),
+                repump::make_atoms_dark::<T>
+                    .after(SimulationSet::Scatter)
+                    // `Dark` must be inserted before atoms are despawned. Nothing else in this step
+                    // needs it, so avoid a sync point.
+                    .before_ignore_deferred(SimulationSet::Cleanup),
             )
                 .in_set(LaserCoolingSystemsSet::Set),
         );

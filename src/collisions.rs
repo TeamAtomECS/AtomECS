@@ -20,7 +20,7 @@ use hashbrown::HashMap;
 use nalgebra::Vector3;
 use rand::Rng;
 use bevy::prelude::*;
-use crate::integrator::IntegrationSet;
+use crate::schedule::{configure_simulation_sets, SimulationSet};
 use crate::integrator::AtomECSBatchStrategy;
 
 /// A resource that indicates that the simulation should apply scattering
@@ -285,8 +285,8 @@ pub struct CollisionPlugin;
 impl Plugin for CollisionPlugin {
     fn build(&self, app: &mut App) {
         // Note that the collisions system must be applied after the velocity integrator or it will violate conservation of energy and cause heating
-        app.add_systems(PostUpdate, init_boxid_system.after(IntegrationSet::EndIntegration));
-        app.add_systems(PostUpdate, apply_collisions_system.after(IntegrationSet::EndIntegration).after(init_boxid_system));
+        configure_simulation_sets(app);
+        app.add_systems(Update, (init_boxid_system, apply_collisions_system).chain().in_set(SimulationSet::Collide));
     }
 }
 

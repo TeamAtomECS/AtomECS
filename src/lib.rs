@@ -24,6 +24,7 @@ pub mod magnetic;
 pub mod maths;
 pub mod output;
 pub mod ramp;
+pub mod schedule;
 pub mod shapes;
 pub mod sim_region;
 pub mod simulation;

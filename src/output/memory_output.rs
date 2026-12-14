@@ -40,6 +40,7 @@ where
     }
 }
 
+/// Stores data in the [MemoryOutputResource]. Add it to [SimulationSet::Output](crate::schedule::SimulationSet::Output).
 pub fn save_to_memory<T>(
     step: Res<Step>,
     mut memory_resource: ResMut<MemoryOutputResource<T>>,

@@ -68,7 +68,11 @@ fn main() {
     app.add_plugins(atomecs::initiate::InitiatePlugin);
     app.add_plugins(atomecs::magnetic::MagneticsPlugin);
     app.add_plugins(atomecs::sim_region::SimulationRegionPlugin);
-    app.add_systems(Update, atomecs::output::console_output::console_output);
+    app.add_systems(
+        Update,
+        atomecs::output::console_output::console_output
+            .in_set(atomecs::schedule::SimulationSet::Output),
+    );
     //app.add_startup_system(setup_world);
 
     // TODO: Configure bevy compute pool size

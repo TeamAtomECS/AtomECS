@@ -9,6 +9,7 @@
 //! This module defines the [NewlyCreated](struct.NewlyCreated.html) component, and also the
 //! system responsible for cleaning up these components each integration step.
 
+use crate::schedule::{configure_simulation_sets, SimulationSet};
 use bevy::prelude::*;
 
 /// A marker component that indicates an entity has been created within the last frame.
@@ -25,24 +26,24 @@ pub struct NewlyCreated;
 ///
 /// ## When does this system run?
 ///
-/// This system runs *just before* new atoms are added to the world.
-/// Thus, any atoms flagged as [NewlyCreated] from the previous frame are deflagged before the new flagged atoms are created.
+/// This system runs before [`SimulationSet::Create`], so it only sees atoms flagged as [NewlyCreated] in the previous frame.
+/// Otherwise, atoms could lose the marker before any components are attached to them.
 ///
-/// It runs in `Update`, after the [`InitiateSet::AttachToNewlyCreated`] systems (which run in
-/// `PreUpdate`) have attached the required components.
+/// It runs after the [`InitiateSet::AttachToNewlyCreated`] systems have attached the required
+/// components. The marker itself stays until the commands are applied at the end of the step.
 fn deflag_new_atoms(mut commands: Commands, query: Query<Entity, With<NewlyCreated>>) {
     for ent in query.iter() {
         commands.entity(ent).remove::<NewlyCreated>();
     }
 }
 
-/// System set, in the [`bevy::app::PreUpdate`] schedule, for systems that attach per-atom
+/// System set, in the [`Update`] schedule, for systems that attach per-atom
 /// components to [NewlyCreated] atoms.
 ///
 /// Any system that reads the [NewlyCreated] marker to attach components (e.g. the sampler components
 /// added by the `magnetic`, `laser`, `laser_cooling` and `sim_region` modules) should be registered
-/// in this set. Running in `PreUpdate` guarantees the attachment happens before [`deflag_new_atoms`]
-/// (in `Update`) removes the marker, regardless of the rest of the system graph.
+/// in this set. It is part of [`SimulationSet::Initialise`], and [`deflag_new_atoms`] is ordered
+/// after it, so the attachment always happens before the marker is removed.
 #[derive(PartialEq, Clone, Hash, Debug, Eq, SystemSet)]
 pub enum InitiateSet {
     /// Systems that attach per-atom components to [NewlyCreated] atoms.
@@ -52,10 +53,14 @@ pub enum InitiateSet {
 pub struct InitiatePlugin;
 impl Plugin for InitiatePlugin {
     fn build(&self, app: &mut App) {
-        app.configure_sets(PreUpdate, InitiateSet::AttachToNewlyCreated);
+        configure_simulation_sets(app);
         app.add_systems(
             Update,
-            deflag_new_atoms.before(crate::atom_sources::emit::emit_once_system),
+            deflag_new_atoms
+                .after(SimulationSet::Initialise)
+                // These sets do not need the marker to be gone, so avoid a sync point.
+                .before_ignore_deferred(SimulationSet::Create)
+                .before_ignore_deferred(SimulationSet::Cleanup),
         );
     }
 }

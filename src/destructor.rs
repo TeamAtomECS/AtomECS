@@ -5,6 +5,7 @@
 //! Removing atoms that will not be of interest for further simulation (eg, those that escape the trapping region)
 //! ensures that CPU time will not be wasted simulating them.
 
+use crate::schedule::{configure_simulation_sets, SimulationSet};
 use bevy::prelude::*;
 
 /// A system that deletes entities which have been marked for destruction using the [ToBeDestroyed] component.
@@ -13,7 +14,8 @@ fn delete_to_be_destroyed_entities(
     mut commands: Commands,
 ) {
     query.into_iter().for_each(|entity| {
-        commands.entity(entity).despawn();
+        // The atom may also have left the simulation region, and be despawned already.
+        commands.entity(entity).try_despawn();
     });
 }
 
@@ -23,7 +25,8 @@ fn delete_to_be_destroyed_entities(
 pub struct DestroyAtomsPlugin;
 impl Plugin for DestroyAtomsPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(PostUpdate, delete_to_be_destroyed_entities);
+        configure_simulation_sets(app);
+        app.add_systems(Update, delete_to_be_destroyed_entities.in_set(SimulationSet::Cleanup));
     }
 }
 
@@ -31,6 +34,8 @@ impl Plugin for DestroyAtomsPlugin {
 ///
 /// Note that the entity will not be removed instantly once the component is added, as it requires a call to `world.maintain`.
 /// The entity will typically persist for the remainder of the frame.
+///
+/// To remove the entity in the same step, add this component before [SimulationSet::Cleanup].
 #[derive(Default, Component)]
 pub struct ToBeDestroyed;
 

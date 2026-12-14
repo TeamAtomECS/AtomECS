@@ -5,6 +5,7 @@
 
 use crate::atom::Atom;
 use crate::integrator::Step;
+use crate::schedule::{configure_simulation_sets, SimulationSet};
 use bevy::prelude::*;
 use nalgebra::Vector3;
 use std::fmt::Display;
@@ -77,7 +78,8 @@ where
             formatter: PhantomData,
             marker: PhantomData,
         });
-        app.add_systems(Update, update_writers::<C, F, A>);
+        configure_simulation_sets(app);
+        app.add_systems(Update, update_writers::<C, F, A>.in_set(SimulationSet::Output));
     }
 }
 

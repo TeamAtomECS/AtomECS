@@ -16,6 +16,8 @@ use bevy::prelude::*;
 use bevy::ecs::component::Mutable;
 
 use crate::integrator::{AtomECSBatchStrategy, Step, Timestep};
+use crate::magnetic::top::rotate_uniform_fields;
+use crate::schedule::{configure_simulation_sets, SimulationSet};
 use std::marker::PhantomData;
 
 pub trait Lerp<T> {
@@ -108,7 +110,14 @@ where
     T: Lerp<T> + Component<Mutability = Mutable> + Clone,
 {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, apply_ramp::<T>);
+        configure_simulation_sets(app);
+        app.add_systems(
+            Update,
+            apply_ramp::<T>
+                .in_set(SimulationSet::Ramp)
+                // The parameters of the rotation may themselves be ramped.
+                .before(rotate_uniform_fields),
+        );
     }
 }
 

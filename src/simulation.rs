@@ -5,7 +5,8 @@ use bevy::{app::TaskPoolThreadAssignmentPolicy, log::LogPlugin, prelude::*};
 use crate::{
     destructor::DestroyAtomsPlugin, gravity::GravityPlugin, initiate::InitiatePlugin,
     integrator::IntegrationPlugin, magnetic::MagneticsPlugin,
-    output::console_output::console_output, sim_region::SimulationRegionPlugin,
+    output::console_output::console_output, schedule::SimulationSet,
+    sim_region::SimulationRegionPlugin,
 };
 
 /// Used to construct a simulation in AtomECS.
@@ -79,7 +80,7 @@ impl Default for SimulationBuilder {
         builder.app.add_plugins(GravityPlugin);
         builder.app.add_plugins(DestroyAtomsPlugin);
         builder.app.add_plugins(InitiatePlugin);
-        builder.app.add_systems(Update, console_output);
+        builder.app.add_systems(Update, console_output.in_set(SimulationSet::Output));
         builder
     }
 }
