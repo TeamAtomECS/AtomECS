@@ -61,6 +61,7 @@ mod tests {
     use crate::initiate::NewlyCreated;
     use crate::integrator::Timestep;
     use crate::laser::{gaussian::GaussianBeam, LaserPlugin};
+    use crate::laser_cooling::force::EmissionForceOption;
     use crate::laser_cooling::photons_scattered::{
         ActualPhotonsScatteredVector, ScatteringFluctuationsOption,
     };
@@ -92,6 +93,7 @@ mod tests {
         let mut app = builder.build();
         app.insert_resource(Timestep { delta: 1.0e-6 });
         app.insert_resource(fluctuations);
+        app.insert_resource(EmissionForceOption::default());
         app.world_mut().spawn((
             CoolingLight::for_transition::<Strontium88_461>(0.0, 1),
             GaussianBeam {
@@ -120,13 +122,11 @@ mod tests {
         (app, atom)
     }
 
-    /// Photons scattered from the only laser.
-    fn photons(app: &App, atom: Entity) -> f64 {
+    fn photons(app: &App, atom: Entity) -> u64 {
         app.world()
             .get::<ActualPhotonsScatteredVector<Strontium88_461, N>>(atom)
             .unwrap()
-            .contents[0]
-            .scattered
+            .calculate_total_scattered()
     }
 
     fn force(app: &App, atom: Entity) -> Vector3<f64> {
@@ -152,8 +152,10 @@ mod tests {
             for _ in 0..5 {
                 app.update();
             }
-            assert!(photons(&app, atom) > 0.0);
+            assert!(photons(&app, atom) > 0);
             assert!(force(&app, atom).x > 0.0);
+            // Only spontaneous emission pushes the atom sideways.
+            assert_ne!(force(&app, atom).y, 0.0);
             assert!(status(&app, atom));
             assert!(!app.world().entity(atom).contains::<Dark>());
 
@@ -164,7 +166,7 @@ mod tests {
 
             for _ in 0..5 {
                 app.update();
-                assert_eq!(photons(&app, atom), 0.0);
+                assert_eq!(photons(&app, atom), 0);
                 assert_eq!(force(&app, atom), Vector3::zeros());
             }
 
@@ -175,8 +177,34 @@ mod tests {
                 .insert(TransitionStatus::<Strontium88_461>::new(true))
                 .remove::<Dark>();
             app.update();
-            assert!(photons(&app, atom) > 0.0);
+            assert!(photons(&app, atom) > 0);
             assert!(force(&app, atom).x > 0.0);
+        }
+    }
+
+    /// No photons are counted from a laser which has been removed.
+    #[test]
+    fn test_removed_laser_scatters_no_light() {
+        for fluctuations in [
+            ScatteringFluctuationsOption::On,
+            ScatteringFluctuationsOption::Off,
+        ] {
+            let (mut app, atom) = build_simulation(fluctuations);
+            for _ in 0..3 {
+                app.update();
+            }
+            assert!(photons(&app, atom) > 0);
+            let laser = app
+                .world_mut()
+                .query_filtered::<Entity, With<CoolingLight>>()
+                .single(app.world())
+                .unwrap();
+            app.world_mut().despawn(laser);
+            for _ in 0..3 {
+                app.update();
+            }
+            assert_eq!(photons(&app, atom), 0);
+            assert_eq!(force(&app, atom), Vector3::zeros());
         }
     }
 
@@ -191,7 +219,7 @@ mod tests {
             app.update();
         }
         assert!(!status(&app, atom));
-        assert_eq!(photons(&app, atom), 0.0);
+        assert_eq!(photons(&app, atom), 0);
         assert_eq!(force(&app, atom), Vector3::zeros());
     }
 }
