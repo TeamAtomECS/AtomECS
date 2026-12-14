@@ -129,6 +129,8 @@ pub fn attach_components_to_newly_created_atoms<const N: usize, T>(
             .insert(rate::RateCoefficients {
                 contents: [rate::RateCoefficient::<T>::default(); N],
             })
+            // Atoms may be created with the transition already disabled.
+            .insert_if_new(transition::TransitionStatus::<T>::default())
             .insert(twolevel::TwoLevelPopulation::<T>::default())
             .insert(photons_scattered::TotalPhotonsScattered::<T>::default())
             .insert(photons_scattered::ExpectedPhotonsScatteredVector::<T, N> {
