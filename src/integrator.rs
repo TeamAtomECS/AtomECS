@@ -66,7 +66,7 @@ fn velocity_verlet_integrate_position(
 /// Integrates velocity using the velocity-verlet method, and the average of `Force` this frame and `OldForce` from the previous frame.
 ///
 /// The timestep duration is specified by the [Timestep] system resource
-fn velocity_verlet_integrate_velocity(
+pub(crate) fn velocity_verlet_integrate_velocity(
     batch_strategy: Res<AtomECSBatchStrategy>,
     timestep: Res<Timestep>,
     mut query: Query<(&mut Velocity, &Force, &OldForce, &Mass)>,
@@ -91,7 +91,7 @@ fn add_old_force_to_new_atoms(
 }
 
 /// Resets force to zero at the start of each simulation step.
-fn clear_force(mut query: Query<&mut Force>, batch_strategy: Res<AtomECSBatchStrategy>) {
+pub(crate) fn clear_force(mut query: Query<&mut Force>, batch_strategy: Res<AtomECSBatchStrategy>) {
     query
         .par_iter_mut()
         .batching_strategy(batch_strategy.0.clone())

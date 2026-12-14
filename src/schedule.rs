@@ -18,7 +18,7 @@
 //! place systems that touch atoms in one of these sets. In particular, a system which adds to
 //! [Force](crate::atom::Force) must be in [SimulationSet::Forces]. Outside of it, the system may
 //! run before the force is cleared or after it is used, and all or half of its contribution is
-//! silently lost:
+//! lost. The simulation panics on the first step if it finds such a system:
 //!
 //! ```
 //! use atomecs::atom::Force;
@@ -46,11 +46,21 @@
 //! applies the remaining commands when [Update] ends. (Collisions need two more, see
 //! [CollisionPlugin](crate::collisions::CollisionPlugin).)
 
+use crate::atom::Force;
 use crate::initiate::InitiateSet;
-use crate::integrator::IntegrationSet;
+use crate::integrator::{clear_force, velocity_verlet_integrate_velocity, IntegrationSet};
 use crate::laser::LaserSystemsSet;
 use crate::magnetic::MagneticSystemsSet;
+use bevy::ecs::schedule::graph::{DiGraph, Direction};
+use bevy::ecs::schedule::{
+    FlattenedDependencies, NodeId, ScheduleBuildError, ScheduleBuildPass, ScheduleGraph, SystemKey,
+    SystemSetKey,
+};
+use bevy::ecs::system::{System, SystemAccess};
+use bevy::platform::hash::FixedHasher;
 use bevy::prelude::*;
+use indexmap::IndexSet;
+use std::collections::HashSet;
 
 /// The parts of a simulation step. See [crate::schedule] for their order.
 #[derive(PartialEq, Eq, Clone, Copy, Hash, Debug, SystemSet)]
@@ -94,6 +104,9 @@ pub enum SimulationSet {
 /// more than once has no further effect.
 pub fn configure_simulation_sets(app: &mut App) {
     use SimulationSet::*;
+    app.edit_schedule(Update, |schedule| {
+        schedule.add_build_pass(CheckForceSystemsPass);
+    });
     app.configure_sets(
         Update,
         (
@@ -120,6 +133,77 @@ pub fn configure_simulation_sets(app: &mut App) {
     );
 }
 
+/// Panics if a system writes to [Force] but has no order relative to the integrator, as part of its
+/// contribution could then be lost without any sign of a problem.
+///
+/// Exclusive systems are not checked, because bevy does not know which components they use.
+#[derive(Debug)]
+pub(crate) struct CheckForceSystemsPass;
+impl ScheduleBuildPass for CheckForceSystemsPass {
+    type EdgeOptions = ();
+
+    fn add_dependency(&mut self, _from: NodeId, _to: NodeId, _options: Option<&()>) {}
+
+    fn collapse_set(
+        &mut self,
+        _set: SystemSetKey,
+        _systems: &IndexSet<SystemKey, FixedHasher>,
+        _dependency_flattening: &DiGraph<NodeId>,
+    ) -> impl Iterator<Item = (NodeId, NodeId)> {
+        std::iter::empty()
+    }
+
+    fn build(
+        &mut self,
+        world: &mut World,
+        graph: &mut ScheduleGraph,
+        dependency_flattened: FlattenedDependencies<'_>,
+    ) -> Result<(), ScheduleBuildError> {
+        let force = world.register_component::<Force>();
+        let integrator = [
+            IntoSystem::into_system(clear_force).system_type(),
+            IntoSystem::into_system(velocity_verlet_integrate_velocity).system_type(),
+        ];
+
+        // Finds all systems which are ordered before or after the given one.
+        let ordered_with = |system: SystemKey| {
+            let mut found = HashSet::from([system]);
+            for direction in [Direction::Incoming, Direction::Outgoing] {
+                let mut to_visit = vec![system];
+                while let Some(next) = to_visit.pop() {
+                    for neighbor in dependency_flattened.neighbors_directed(next, direction) {
+                        if found.insert(neighbor) {
+                            to_visit.push(neighbor);
+                        }
+                    }
+                }
+            }
+            found
+        };
+        let ordered_with_integrator: Vec<_> = graph
+            .systems
+            .iter()
+            .filter(|(_, system, _)| integrator.contains(&system.system_type()))
+            .map(|(key, _, _)| ordered_with(key))
+            .collect();
+
+        for (key, system, _) in graph.systems.iter() {
+            let writes_force = match graph.systems[key].access() {
+                SystemAccess::Shared(access) => access.combined_access().has_write(force),
+                _ => false,
+            };
+            if writes_force && ordered_with_integrator.iter().any(|o| !o.contains(&key)) {
+                panic!(
+                    "System `{}` writes to `Force`, but may run before the force is cleared or after it \
+                    is used. Add it with `.in_set(SimulationSet::Forces)`. See `atomecs::schedule`.",
+                    system.name()
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,7 +221,6 @@ mod tests {
     use crate::simulation::SimulationBuilder;
     use crate::species::{Rubidium87_780D2, Strontium88, Strontium88_461};
     use bevy::ecs::schedule::{LogLevel, ScheduleBuildSettings};
-    use bevy::ecs::system::System;
     use std::any::TypeId;
 
     const N: usize = 6;
@@ -217,5 +300,27 @@ mod tests {
         let mut app = build_simulation();
         add_collisions(&mut app);
         assert_eq!(count_sync_points(app), 3);
+    }
+
+    fn push_atoms(mut query: Query<&mut Force>) {
+        for mut force in query.iter_mut() {
+            force.force.x += 1.0;
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "writes to `Force`")]
+    fn test_unordered_force_system_panics() {
+        let mut app = build_simulation();
+        app.add_systems(Update, push_atoms);
+        app.update();
+    }
+
+    #[test]
+    fn test_ordered_force_systems_are_accepted() {
+        let mut app = build_simulation();
+        app.add_systems(Update, push_atoms.in_set(SimulationSet::Forces));
+        app.add_systems(Update, push_atoms.after(SimulationSet::Kick));
+        app.update();
     }
 }
