@@ -130,14 +130,13 @@ pub fn calculate_expected_photons_scattered<const N: usize, T: TransitionCompone
             }
 
             for index in 0..expected.contents.len() {
-                if mask.contents[index].filled {
-                    // There are no photons to share out if no laser excites the atom.
-                    expected.contents[index].scattered = if sum_rates > 0.0 {
+                // There are no photons from empty slots, or to share out if no laser excites the atom.
+                expected.contents[index].scattered =
+                    if mask.contents[index].filled && sum_rates > 0.0 {
                         rates.contents[index].rate / sum_rates * total.total
                     } else {
                         0.0
                     };
-                }
             }
         });
 }
