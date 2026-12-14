@@ -5,14 +5,13 @@ use super::zeeman::ZeemanShiftSampler;
 use super::CoolingLight;
 use crate::constant;
 use crate::integrator::AtomECSBatchStrategy;
+use crate::laser::cache::LaserCache;
 use crate::laser::index::LaserIndex;
 use crate::laser_cooling::doppler::DopplerShiftSamplers;
 use bevy::prelude::*;
 use std::f64;
 use std::marker::PhantomData;
 extern crate nalgebra;
-
-const LASER_CACHE_SIZE: usize = 16;
 
 /// Represents total detuning of the atom's transition with respect to each beam
 #[derive(Clone, Copy)]
@@ -69,38 +68,29 @@ pub fn calculate_laser_detuning<const N: usize, T: TransitionComponent>(
     // There are typically only a small number of lasers in a simulation.
     // For a speedup, cache the required components into thread memory,
     // so they can be distributed to parallel workers during the atom loop.
-    type CachedLaser = (LaserIndex, CoolingLight);
-    let mut laser_cache: Vec<CachedLaser> = Vec::new();
-    for (index, cooling) in laser_query.iter() {
-        laser_cache.push((*index, *cooling));
-    }
+    let Some(lasers) = LaserCache::<_, N>::new(
+        laser_query.iter().map(|(&index, &cooling)| (index, cooling)),
+    ) else {
+        return;
+    };
 
-    // Perform the iteration over atoms, `LASER_CACHE_SIZE` at a time.
-    for base_index in (0..laser_cache.len()).step_by(LASER_CACHE_SIZE) {
-        let max_index = laser_cache.len().min(base_index + LASER_CACHE_SIZE);
-        let slice = &laser_cache[base_index..max_index];
-        let mut laser_array = vec![laser_cache[0]; LASER_CACHE_SIZE];
-        laser_array[..max_index].copy_from_slice(slice);
-        let number_in_iteration = slice.len();
+    atom_query
+        .par_iter_mut()
+        .batching_strategy(batch_strategy.0.clone())
+        .for_each(|(mut detuning_sampler, doppler_samplers, zeeman_sampler)| {
+            for (index, cooling) in lasers.iter() {
+                let without_zeeman =
+                    2.0 * constant::PI * (constant::C / cooling.wavelength - T::frequency())
+                        - doppler_samplers.contents[index.index].doppler_shift;
 
-        atom_query
-            .par_iter_mut()
-            .batching_strategy(batch_strategy.0.clone())
-            .for_each(|(mut detuning_sampler, doppler_samplers, zeeman_sampler)| {
-                for (index, cooling) in laser_array.iter().take(number_in_iteration) {
-                    let without_zeeman =
-                        2.0 * constant::PI * (constant::C / cooling.wavelength - T::frequency())
-                            - doppler_samplers.contents[index.index].doppler_shift;
-
-                    detuning_sampler.contents[index.index].detuning_sigma_plus =
-                        without_zeeman - zeeman_sampler.sigma_plus;
-                    detuning_sampler.contents[index.index].detuning_sigma_minus =
-                        without_zeeman - zeeman_sampler.sigma_minus;
-                    detuning_sampler.contents[index.index].detuning_pi =
-                        without_zeeman - zeeman_sampler.sigma_pi;
-                }
-            });
-    }
+                detuning_sampler.contents[index.index].detuning_sigma_plus =
+                    without_zeeman - zeeman_sampler.sigma_plus;
+                detuning_sampler.contents[index.index].detuning_sigma_minus =
+                    without_zeeman - zeeman_sampler.sigma_minus;
+                detuning_sampler.contents[index.index].detuning_pi =
+                    without_zeeman - zeeman_sampler.sigma_pi;
+            }
+        });
 }
 
 #[cfg(test)]

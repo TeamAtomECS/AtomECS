@@ -5,10 +5,9 @@ use super::CoolingLight;
 use crate::atom::Velocity;
 use crate::integrator::AtomECSBatchStrategy;
 use crate::laser::gaussian::GaussianBeam;
+use crate::laser::cache::LaserCache;
 use crate::laser::index::LaserIndex;
 use serde::Serialize;
-
-const LASER_CACHE_SIZE: usize = 16;
 
 /// Represents the Dopplershift of the atom with respect to each beam due to the atom velocity
 #[derive(Clone, Copy, Serialize)]
@@ -46,31 +45,22 @@ pub fn calculate_doppler_shift<const N: usize>(
     // There are typically only a small number of lasers in a simulation.
     // For a speedup, cache the required components into thread memory,
     // so they can be distributed to parallel workers during the atom loop.
-    type CachedLaser = (CoolingLight, LaserIndex, GaussianBeam);
-    let mut laser_cache: Vec<CachedLaser> = Vec::new();
-    for (&cooling, &index, &gaussian) in laser_query.iter() {
-        laser_cache.push((cooling, index, gaussian));
-    }
+    let Some(lasers) = LaserCache::<_, N>::new(
+        laser_query.iter().map(|(&cooling, &index, &gaussian)| (cooling, index, gaussian)),
+    ) else {
+        return;
+    };
 
-    // Perform the iteration over atoms, `LASER_CACHE_SIZE` at a time.
-    for base_index in (0..laser_cache.len()).step_by(LASER_CACHE_SIZE) {
-        let max_index = laser_cache.len().min(base_index + LASER_CACHE_SIZE);
-        let slice = &laser_cache[base_index..max_index];
-        let mut laser_array = vec![laser_cache[0]; LASER_CACHE_SIZE];
-        laser_array[..max_index].copy_from_slice(slice);
-        let number_in_iteration = slice.len();
-
-        atom_query
-            .par_iter_mut()
-            .batching_strategy(batch_strategy.0.clone())
-            .for_each(|(mut sampler, vel)| {
-                for (cooling, index, gaussian) in laser_array.iter().take(number_in_iteration) {
-                    sampler.contents[index.index].doppler_shift = vel
-                        .vel
-                        .dot(&(gaussian.direction.normalize() * cooling.wavenumber()));
-                }
-            });
-    }
+    atom_query
+        .par_iter_mut()
+        .batching_strategy(batch_strategy.0.clone())
+        .for_each(|(mut sampler, vel)| {
+            for (cooling, index, gaussian) in lasers.iter() {
+                sampler.contents[index.index].doppler_shift = vel
+                    .vel
+                    .dot(&(gaussian.direction.normalize() * cooling.wavenumber()));
+            }
+        });
 }
 
 /// Component that holds a list of [DopplerShiftSampler]s

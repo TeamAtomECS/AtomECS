@@ -4,6 +4,7 @@ use super::transition::TransitionComponent;
 use super::CoolingLight;
 use crate::constant;
 use crate::laser::gaussian::GaussianBeam;
+use crate::laser::cache::LaserCache;
 use crate::laser::index::LaserIndex;
 use crate::laser_cooling::photons_scattered::ActualPhotonsScatteredVector;
 use bevy::prelude::*;
@@ -14,8 +15,6 @@ use rand_distr::{Distribution, Normal, UnitSphere};
 use crate::atom::Force;
 use crate::constant::HBAR;
 use crate::integrator::{AtomECSBatchStrategy, Timestep};
-
-const LASER_CACHE_SIZE: usize = 16;
 
 /// This sytem calculates the forces from absorbing photons from the CoolingLight entities.
 ///
@@ -32,33 +31,24 @@ pub fn calculate_absorption_forces<const N: usize, T: TransitionComponent>(
     // There are typically only a small number of lasers in a simulation.
     // For a speedup, cache the required components into thread memory,
     // so they can be distributed to parallel workers during the atom loop.
-    type CachedLaser = (CoolingLight, LaserIndex, GaussianBeam);
-    let mut laser_cache: Vec<CachedLaser> = Vec::new();
-    for (cooling, index, gaussian) in laser_query.iter() {
-        laser_cache.push((*cooling, *index, *gaussian));
-    }
+    let Some(lasers) = LaserCache::<_, N>::new(
+        laser_query.iter().map(|(&cooling, &index, &gaussian)| (cooling, index, gaussian)),
+    ) else {
+        return;
+    };
 
-    // Perform the iteration over atoms, `LASER_CACHE_SIZE` at a time.
-    for base_index in (0..laser_cache.len()).step_by(LASER_CACHE_SIZE) {
-        let max_index = laser_cache.len().min(base_index + LASER_CACHE_SIZE);
-        let slice = &laser_cache[base_index..max_index];
-        let mut laser_array = vec![laser_cache[0]; LASER_CACHE_SIZE];
-        laser_array[..max_index].copy_from_slice(slice);
-        let number_in_iteration = slice.len();
-
-        atom_query
-            .par_iter_mut()
-            .batching_strategy(batch_strategy.0.clone())
-            .for_each(|(scattered, mut force)| {
-                for (cooling, index, gaussian) in laser_array.iter().take(number_in_iteration) {
-                    let new_force = scattered.contents[index.index].scattered * HBAR
-                        / timestep.delta
-                        * gaussian.direction.normalize()
-                        * cooling.wavenumber();
-                    force.force += new_force;
-                }
-            });
-    }
+    atom_query
+        .par_iter_mut()
+        .batching_strategy(batch_strategy.0.clone())
+        .for_each(|(scattered, mut force)| {
+            for (cooling, index, gaussian) in lasers.iter() {
+                let new_force = scattered.contents[index.index].scattered * HBAR
+                    / timestep.delta
+                    * gaussian.direction.normalize()
+                    * cooling.wavenumber();
+                force.force += new_force;
+            }
+        });
 }
 
 /// A resource that indicates that the simulation should apply random forces

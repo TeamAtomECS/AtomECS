@@ -4,11 +4,10 @@ use super::frame::Frame;
 use super::gaussian::{get_gaussian_beam_intensity, CircularMask, GaussianBeam};
 use crate::atom::Position;
 use crate::integrator::AtomECSBatchStrategy;
+use crate::laser::cache::LaserCache;
 use crate::laser::index::LaserIndex;
 use bevy::prelude::*;
 use serde::Serialize;
-
-const LASER_CACHE_SIZE: usize = 16;
 
 /// Represents the laser intensity at the position of the atom with respect to a certain laser beam
 #[derive(Clone, Copy, Serialize)]
@@ -71,48 +70,28 @@ pub fn sample_laser_intensities<const N: usize, FilterT>(
     // There are typically only a small number of lasers in a simulation.
     // For a speedup, cache the required components into thread memory,
     // so they can be distributed to parallel workers during the atom loop.
-    type CachedLaser = (
-        LaserIndex,
-        GaussianBeam,
-        Option<CircularMask>,
-        Option<Frame>,
-    );
-    let mut laser_cache: Vec<CachedLaser> = Vec::new();
-    for (laser_entity, index, gaussian) in laser_query.iter() {
-        laser_cache.push((
-            *index,
-            *gaussian,
-            if mask_query.contains(laser_entity) {
-                Some(*mask_query.get(laser_entity).unwrap())
-            } else {
-                None
-            },
-            if frame_query.contains(laser_entity) {
-                Some(*frame_query.get(laser_entity).unwrap())
-            } else {
-                None
-            },
-        ));
-    }
+    let Some(lasers) = LaserCache::<_, N>::new(laser_query.iter().map(
+        |(laser_entity, &index, &gaussian)| {
+            (
+                index,
+                gaussian,
+                mask_query.get(laser_entity).ok().copied(),
+                frame_query.get(laser_entity).ok().copied(),
+            )
+        },
+    )) else {
+        return;
+    };
 
-    // Perform the iteration over atoms, `LASER_CACHE_SIZE` at a time.
-    for base_index in (0..laser_cache.len()).step_by(LASER_CACHE_SIZE) {
-        let max_index = laser_cache.len().min(base_index + LASER_CACHE_SIZE);
-        let slice = &laser_cache[base_index..max_index];
-        let mut laser_array = vec![laser_cache[0]; LASER_CACHE_SIZE];
-        laser_array[..max_index].copy_from_slice(slice);
-        let number_in_iteration = slice.len();
-
-        sampler_query
-            .par_iter_mut()
-            .batching_strategy(batch_strategy.0.clone())
-            .for_each(|(mut samplers, pos)| {
-                for (index, gaussian, mask, frame) in laser_array.iter().take(number_in_iteration) {
-                    samplers.contents[index.index].intensity =
-                        get_gaussian_beam_intensity(gaussian, pos, mask.as_ref(), frame.as_ref());
-                }
-            });
-    }
+    sampler_query
+        .par_iter_mut()
+        .batching_strategy(batch_strategy.0.clone())
+        .for_each(|(mut samplers, pos)| {
+            for (index, gaussian, mask, frame) in lasers.iter() {
+                samplers.contents[index.index].intensity =
+                    get_gaussian_beam_intensity(gaussian, pos, mask.as_ref(), frame.as_ref());
+            }
+        });
 }
 
 #[cfg(test)]
