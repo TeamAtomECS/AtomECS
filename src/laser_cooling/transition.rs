@@ -1,4 +1,5 @@
 use bevy::prelude::*;
+use std::marker::PhantomData;
 
 /// Physical constants of an atomic transition used for laser cooling.
 pub trait AtomicTransition {
@@ -31,6 +32,40 @@ pub trait AtomicTransition {
 /// A transition which can be used as a component.
 pub trait TransitionComponent : AtomicTransition + Component + Send + Sync + Default + Copy {}
 impl<T: AtomicTransition + Component + Send + Sync + Default + Copy> TransitionComponent for T {}
+
+/// Whether an atom can currently scatter light using transition `T`.
+///
+/// It is added to new atoms which have the transition, and is enabled by default. An atom scatters no photons
+/// on a disabled transition, and so feels no force from it.
+///
+/// To record *why* a transition is disabled, add a marker component such as [Dark](super::repump::Dark).
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransitionStatus<T>
+where
+    T: TransitionComponent,
+{
+    pub enabled: bool,
+    phantom: PhantomData<T>,
+}
+impl<T> TransitionStatus<T>
+where
+    T: TransitionComponent,
+{
+    pub fn new(enabled: bool) -> Self {
+        TransitionStatus {
+            enabled,
+            phantom: PhantomData,
+        }
+    }
+}
+impl<T> Default for TransitionStatus<T>
+where
+    T: TransitionComponent,
+{
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
 
 /// Generates a laser-cooling transition.
 /// 

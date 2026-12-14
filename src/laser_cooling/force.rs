@@ -15,8 +15,6 @@ use crate::atom::Force;
 use crate::constant::HBAR;
 use crate::integrator::{AtomECSBatchStrategy, Timestep};
 
-use crate::laser_cooling::repump::*;
-
 const LASER_CACHE_SIZE: usize = 16;
 
 /// This sytem calculates the forces from absorbing photons from the CoolingLight entities.
@@ -27,7 +25,7 @@ const LASER_CACHE_SIZE: usize = 16;
 /// corresponding to the entries in the `ActualPhotonsScatteredVector` vector.
 pub fn calculate_absorption_forces<const N: usize, T: TransitionComponent>(
     laser_query: Query<(&CoolingLight, &LaserIndex, &GaussianBeam)>,
-    mut atom_query: Query<(&ActualPhotonsScatteredVector<T, N>, &mut Force), Without<Dark>>,
+    mut atom_query: Query<(&ActualPhotonsScatteredVector<T, N>, &mut Force)>,
     batch_strategy: Res<AtomECSBatchStrategy>,
     timestep: Res<Timestep>,
 ) {

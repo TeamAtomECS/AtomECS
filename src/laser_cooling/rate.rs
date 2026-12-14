@@ -4,7 +4,7 @@ extern crate serde;
 
 use std::marker::PhantomData;
 
-use super::transition::TransitionComponent;
+use super::transition::{TransitionComponent, TransitionStatus};
 use super::CoolingLight;
 use crate::integrator::AtomECSBatchStrategy;
 use crate::laser::gaussian::GaussianBeam;
@@ -57,6 +57,8 @@ where
 /// This is also the System that currently takes care of handling the polarizations correctly.
 /// The polarization is projected onto the quantization axis given by the local magnetic
 /// field vector. For fully polarized CoolingLight all projection pre-factors add up to 1.
+///
+/// The rates are zero if the transition is disabled, see [TransitionStatus].
 pub fn calculate_rate_coefficients<const N: usize, T>(
     laser_query: Query<(&CoolingLight, &LaserIndex, &GaussianBeam)>,
     mut atom_query: Query<
@@ -64,6 +66,7 @@ pub fn calculate_rate_coefficients<const N: usize, T>(
             &LaserDetuningSamplers<T, N>,
             &LaserIntensitySamplers<N>,
             &MagneticFieldSampler,
+            &TransitionStatus<T>,
             &mut RateCoefficients<T, N>,
         ),
         With<T>,
@@ -76,7 +79,7 @@ pub fn calculate_rate_coefficients<const N: usize, T>(
     atom_query
         .par_iter_mut()
         .batching_strategy(batch_strategy.0.clone())
-        .for_each(|(_, _, _, mut rates)| {
+        .for_each(|(_, _, _, _, mut rates)| {
             rates.contents = [RateCoefficient::default(); N];
         });
 
@@ -85,7 +88,12 @@ pub fn calculate_rate_coefficients<const N: usize, T>(
         atom_query
             .par_iter_mut()
             .batching_strategy(batch_strategy.0.clone())
-            .for_each(|(detunings, intensities, bfield, mut rates)| {
+            .for_each(|(detunings, intensities, bfield, status, mut rates)| {
+                if !status.enabled {
+                    rates.contents[index.index].rate = 0.0;
+                    return;
+                }
+
                 let beam_direction_vector = gaussian.direction.normalize();
                 let costheta = if bfield.field.norm_squared() < (10.0 * f64::EPSILON) {
                     0.0
@@ -181,6 +189,7 @@ pub mod tests {
                 gradient: Vector3::new(0.0, 0.0, 0.0),
                 jacobian: Matrix3::zeros(),
             })
+            .insert(TransitionStatus::<Strontium88_461>::default())
             .insert(RateCoefficients {
                 contents: [RateCoefficient::<Strontium88_461>::default(); LASER_COUNT],
             })
