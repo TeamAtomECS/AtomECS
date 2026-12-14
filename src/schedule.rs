@@ -5,9 +5,9 @@
 //! orders them:
 //!
 //! ```text
-//! Move -> Initialise -> Ramp -> SampleFields -+-> Scatter -+-> Output -+-> Kick --+-> Collide
-//!              |             -> SampleLasers -+-> Forces --+           +-> Cleanup-+
-//!              +-> Create ---------------------------------------------------------+
+//! Move -> Initialise -> Ramp -> SampleFields -+-> Scatter -+-> Kick -> Output -> Cleanup -+-> Collide
+//!              |             -> SampleLasers -+-> Forces --+                              |
+//!              +-> Create -----------------------------------------------------------------+
 //! ```
 //!
 //! Parts which are not joined by arrows do not depend on each other, and may overlap in time.
@@ -84,12 +84,13 @@ pub enum SimulationSet {
     /// Starts once fields and lasers are sampled, but does not wait for [SimulationSet::Scatter]:
     /// a force which depends on scattered photons must also be `.after(SimulationSet::Scatter)`.
     Forces,
-    /// Data is written to file, memory or console.
-    ///
-    /// Positions and forces are those of this step, velocities are from before the [SimulationSet::Kick].
-    Output,
     /// Velocities are advanced using the mean of the previous and current force.
     Kick,
+    /// Data is written to file, memory or console.
+    ///
+    /// Positions, velocities and forces are all those at the end of this step, but velocities do not
+    /// yet include collisions. Atoms which are removed in this step are still present.
+    Output,
     /// Atoms are removed from the simulation.
     Cleanup,
     /// Atom sources create new atoms, which take part in the simulation from the next step.
@@ -114,11 +115,12 @@ pub fn configure_simulation_sets(app: &mut App) {
             Ramp.after(Initialise),
             (SampleFields, SampleLasers).after(Ramp),
             (Scatter, Forces).after(SampleFields).after(SampleLasers),
-            Output.after(Scatter).after(Forces),
-            (Kick, Cleanup).after(Output),
+            Kick.after(Scatter).after(Forces),
+            Output.after(Kick),
+            Cleanup.after(Output),
             // Creating atoms can be slow, so let it overlap with everything else.
             Create.after(Initialise),
-            Collide.after(Kick).after(Cleanup).after(Create),
+            Collide.after(Cleanup).after(Create),
         ),
     );
     app.configure_sets(
@@ -207,6 +209,9 @@ impl ScheduleBuildPass for CheckForceSystemsPass {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::atom::{Mass, Position, Velocity};
+    use crate::constant::AMU;
+    use crate::integrator::{IntegrationPlugin, OldForce, Timestep};
     use crate::atom_sources::{AtomSourcePlugin, VelocityCap};
     use crate::collisions::{
         ApplyCollisionsOption, CollisionParameters, CollisionPlugin, CollisionsTracker,
@@ -322,5 +327,43 @@ mod tests {
         app.add_systems(Update, push_atoms.in_set(SimulationSet::Forces));
         app.add_systems(Update, push_atoms.after(SimulationSet::Kick));
         app.update();
+    }
+
+    /// Output must see the velocity at the same time as the position.
+    #[test]
+    fn test_output_sees_final_velocity() {
+        #[derive(Resource)]
+        struct Output(f64);
+
+        let mut app = App::new();
+        app.add_plugins(IntegrationPlugin);
+        app.insert_resource(Timestep { delta: 1.0 });
+        app.insert_resource(Output(0.0));
+        app.add_systems(Update, push_atoms.in_set(SimulationSet::Forces));
+        app.add_systems(
+            Update,
+            (|query: Query<&Velocity>, mut output: ResMut<Output>| {
+                output.0 = query.single().unwrap().vel.x;
+            })
+            .in_set(SimulationSet::Output),
+        );
+        let atom = app
+            .world_mut()
+            .spawn((
+                Position::default(),
+                Velocity {
+                    vel: nalgebra::Vector3::zeros(),
+                },
+                Force::default(),
+                OldForce::default(),
+                Mass { value: 1.0 / AMU },
+            ))
+            .id();
+        for _ in 0..3 {
+            app.update();
+            let velocity = app.world().get::<Velocity>(atom).unwrap().vel.x;
+            assert!(velocity > 0.0);
+            assert_eq!(app.world().resource::<Output>().0, velocity);
+        }
     }
 }
