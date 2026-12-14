@@ -1,5 +1,6 @@
 //! Calculation and initialization of laser quantities, eg intensities and indexing.
 
+pub(crate) mod cache;
 pub mod frame;
 pub mod gaussian;
 pub mod index;
@@ -51,7 +52,7 @@ impl<const N: usize> Plugin for LaserPlugin<N> {
         configure_simulation_sets(app);
         app.add_systems(Update,
             (
-                index::index_lasers
+                index::index_lasers::<N>
                     .in_set(LaserSystemsSet::SamplersReady)
                     .in_set(LaserSystemsSet::IndexLasers),
                 intensity::initialise_laser_intensity_samplers::<N>

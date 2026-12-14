@@ -1,6 +1,7 @@
 //! Handles indexes for laser beams.
 //!
 
+use super::cache::panic_too_many_lasers;
 use bevy::prelude::*;
 
 /// An index that uniquely identifies a laser entity.
@@ -17,13 +18,18 @@ pub struct LaserIndex {
 }
 
 /// Assigns a unique [LaserIndex] to each laser.
-pub fn index_lasers(mut query: Query<&mut LaserIndex>) {
+///
+/// Panics if there are more than `N` lasers.
+pub fn index_lasers<const N: usize>(mut query: Query<&mut LaserIndex>) {
     let mut iter = 0;
     let mut need_to_assign_indices = false;
     for index in query.iter() {
         if !index.initiated {
             need_to_assign_indices = true;
         }
+    }
+    if query.iter().len() > N {
+        panic_too_many_lasers::<N>();
     }
     if need_to_assign_indices {
         for mut index in query.iter_mut() {
@@ -45,7 +51,7 @@ pub mod tests {
         let test_entity_1 = app.world_mut().spawn(LaserIndex::default()).id();
         let test_entity_2 = app.world_mut().spawn(LaserIndex::default()).id();
 
-        app.add_systems(Update, index_lasers);
+        app.add_systems(Update, index_lasers::<4>);
         app.update();
 
         let index_1 = app
