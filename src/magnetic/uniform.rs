@@ -2,7 +2,7 @@
 use bevy::prelude::*;
 use super::analytic::AnalyticField;
 use crate::ramp::Lerp;
-use nalgebra::Vector3;
+use nalgebra::{Matrix3, Vector3};
 
 /// A component representing a uniform bias field, of the form `B = [ B_x, B_y, B_z ]`
 #[derive(Clone, Copy, Component, Lerp)]
@@ -16,8 +16,12 @@ impl AnalyticField for UniformMagneticField {
         self.field
     }
 
-    fn calculate_jacobian(&self) -> bool {
-        false // no point - zero everywhere.
+    fn get_jacobian(
+        &self,
+        _origin: Vector3<f64>,
+        _field_point: Vector3<f64>,
+    ) -> Option<Matrix3<f64>> {
+        Some(Matrix3::zeros())
     }
 }
 

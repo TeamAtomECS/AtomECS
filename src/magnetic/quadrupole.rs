@@ -2,7 +2,7 @@
 
 use super::analytic::AnalyticField;
 use bevy::prelude::*;
-use nalgebra::{Unit, Vector3};
+use nalgebra::{Matrix3, Unit, Vector3};
 
 /// A component representing a 3D quadrupole field.
 #[derive(Clone, Copy, Component)]
@@ -33,8 +33,14 @@ impl AnalyticField for QuadrupoleField3D {
         self.gradient * (r_comp - 2.0 * z_comp)
     }
 
-    fn calculate_jacobian(&self) -> bool {
-        true
+    /// The gradient is the same everywhere.
+    fn get_jacobian(
+        &self,
+        _origin: Vector3<f64>,
+        _field_point: Vector3<f64>,
+    ) -> Option<Matrix3<f64>> {
+        let axis = self.direction * self.direction.transpose();
+        Some(self.gradient * (Matrix3::identity() - 3.0 * axis))
     }
 }
 
@@ -80,8 +86,15 @@ impl AnalyticField for QuadrupoleField2D {
         self.gradient * (out_comp - in_comp)
     }
 
-    fn calculate_jacobian(&self) -> bool {
-        true
+    /// The gradient is the same everywhere.
+    fn get_jacobian(
+        &self,
+        _origin: Vector3<f64>,
+        _field_point: Vector3<f64>,
+    ) -> Option<Matrix3<f64>> {
+        let out_axis = self.direction_out * self.direction_out.transpose();
+        let in_axis = self.direction_in * self.direction_in.transpose();
+        Some(self.gradient * (out_axis - in_axis))
     }
 }
 
@@ -116,7 +129,7 @@ pub mod tests {
 
         let mut app = App::new();
         app.insert_resource(AtomECSBatchStrategy::default());
-        app.add_systems(Update, calculate_field_contributions::<QuadrupoleField3D>);
+        app.add_systems(Update, calculate_field_contributions::<QuadrupoleField3D, 0>);
 
         let atom1 = app
             .world_mut()
