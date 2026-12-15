@@ -12,6 +12,10 @@ crate-type = ["dylib"]
 atomecs = { package = "atomecs-kernels", path = ".." }
 spirv-std = "0.11.0"
 
+[features]
+# Kernels for GPUs with 64-bit integers. Build with `cargo gpu build --features int64 --capabilities Int64`.
+int64 = ["atomecs/int64"]
+
 [lints.rust]
 unexpected_cfgs = { level = "allow" }
 

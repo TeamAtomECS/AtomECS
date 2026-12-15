@@ -274,14 +274,14 @@ impl Arg {
             column: Some(cells::<Linked<T, N>>()),
         }
     }
-    /// Seed and step, the same for every function in a step. Kernels add the stream, the atom and the laser.
-    pub fn random(seed: u32, step: u32) -> Arg {
+    /// Seed, step and rounds, the same for every function in a step. Kernels add the stream, the atom and the laser.
+    pub fn random(seed: u32, step: u32, rounds: u32) -> Arg {
         Arg {
             key: Key::Random,
             name: "Random",
             write: false,
-            size: 8,
-            value: [seed, step].iter().flat_map(|x| x.to_le_bytes()).collect(),
+            size: 12,
+            value: [seed, step, rounds].iter().flat_map(|x| x.to_le_bytes()).collect(),
             column: None,
         }
     }

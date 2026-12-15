@@ -41,19 +41,16 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
-/// The kernels of AtomECS, compiled from `kernels/shaders`.
+/// The kernels of AtomECS, compiled from `kernels/shaders`, for any GPU.
 pub const KERNELS: &[u8] = include_bytes!("atomecs.spv");
+/// The same, built with `--capabilities Int64`, for GPUs with 64-bit integers. Random numbers are faster.
+pub const KERNELS_INT64: &[u8] = include_bytes!("atomecs_int64.spv");
 
 /// Runs `#[per_atom]` systems on a GPU. See [crate::gpu].
+#[derive(Default)]
 pub struct GpuPlugin {
+    /// A user's own kernels
     kernels: Vec<Vec<u8>>,
-}
-impl Default for GpuPlugin {
-    fn default() -> Self {
-        GpuPlugin {
-            kernels: vec![KERNELS.to_vec()],
-        }
-    }
 }
 impl GpuPlugin {
     /// Adds kernels of your own, as compiled SPIR-V.
@@ -125,6 +122,8 @@ pub struct Gpu {
     queue: wgpu::Queue,
     /// The name of the adapter
     pub name: String,
+    /// Whether kernels use 64-bit integers
+    pub int64: bool,
     library: Library,
     scatter: wgpu::ComputePipeline,
     kernels: HashMap<String, Arc<Kernel>>,
@@ -204,7 +203,7 @@ const SCATTER: &str = "
 const AHEAD: usize = 24;
 
 impl Gpu {
-    /// Opens the GPU. See [crate::gpu] for which one.
+    /// Opens the GPU. See [crate::gpu] for which one. `spirv`: kernels besides those of AtomECS.
     pub fn new(spirv: &[Vec<u8>]) -> Self {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN,
@@ -232,8 +231,18 @@ impl Gpu {
                     .unwrap()
             }
         };
+        // 64-bit integers make random numbers faster. `ATOMECS_GPU_INT64=off` does without, to compare.
+        let int64 = adapter.features().contains(wgpu::Features::SHADER_INT64)
+            && std::env::var("ATOMECS_GPU_INT64").as_deref() != Ok("off");
+        let mut all = vec![if int64 { KERNELS_INT64 } else { KERNELS }.to_vec()];
+        all.extend(spirv.iter().cloned());
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: None,
+            required_features: if int64 {
+                wgpu::Features::SHADER_INT64
+            } else {
+                wgpu::Features::empty()
+            },
             required_limits: adapter.limits(),
             ..Default::default()
         }))
@@ -247,7 +256,8 @@ impl Gpu {
             device,
             queue,
             name: adapter.get_info().name,
-            library: Library::new(spirv),
+            library: Library::new(&all),
+            int64,
             scatter,
             kernels: Default::default(),
             small: Default::default(),

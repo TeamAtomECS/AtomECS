@@ -1,7 +1,12 @@
 //! The GPU kernels of AtomECS: one for each `#[per_atom]` function, and each transition it is used with.
 //!
-//! Build with `cargo gpu build` in this directory. Kernels which a user's own functions or transitions need are made in
-//! the same way, in a crate of their own.
+//! Build twice in this directory, as `atomecs` ships both:
+//!
+//! - `cargo gpu build`, giving `src/gpu/atomecs.spv`, for any GPU;
+//! - `cargo gpu build --features int64 --capabilities Int64`, giving `src/gpu/atomecs_int64.spv`, for GPUs with 64-bit
+//!   integers, on which random numbers are faster.
+//!
+//! Kernels which a user's own functions or transitions need are made in the same way, in a crate of their own.
 #![cfg(target_arch = "spirv")]
 #![no_std]
 
