@@ -1,5 +1,6 @@
 //! A module that implements systems and components for calculating optical scattering forces in AtomECS.
 
+use crate::clear::clear_values;
 use crate::initiate::NewlyCreated;
 use crate::laser::{index::LaserIndex, LaserPlugin};
 use crate::per_atom::{others_changed, reset_linked};
@@ -148,7 +149,11 @@ where
                     .in_set(SpeciesSet::DopplerShifts)
                     .in_set(LaserCoolingSystemsSet::DetuningRequirements)
                     .after(crate::laser::LaserSystemsSet::IndexLasers),
-                zeeman::calculate_zeeman_shift::<T>
+                (
+                    clear_values::<zeeman::ZeemanShiftSampler<T>>,
+                    zeeman::calculate_zeeman_shift::<T>,
+                )
+                    .chain()
                     .in_set(SimulationSet::SampleFields)
                     .in_set(LaserCoolingSystemsSet::DetuningRequirements)
                     .after(crate::magnetic::calculate_magnetic_field_magnitude_gradient),
@@ -164,13 +169,15 @@ where
                     sampler::calculate_laser_detuning::<N, T>,
                     rate::calculate_rate_coefficients::<N, T>
                         .in_set(LaserCoolingSystemsSet::TwoLevelPopulationRequirements),
-                    rate::clear_total_rate::<T>,
+                    clear_values::<rate::TotalRateCoefficient<T>>,
                     rate::add_to_total_rate::<N, T>,
+                    clear_values::<twolevel::TwoLevelPopulation<T>>,
                     twolevel::calculate_two_level_population::<T>,
+                    clear_values::<photons_scattered::TotalPhotonsScattered<T>>,
                     photons_scattered::calculate_mean_total_photons_scattered::<T>,
                     photons_scattered::calculate_expected_photons_scattered::<N, T>,
                     photons_scattered::calculate_actual_photons_scattered::<N, T>,
-                    photons_scattered::clear_total_actual_photons::<T>,
+                    clear_values::<photons_scattered::TotalActualPhotonsScattered<T>>,
                     photons_scattered::add_to_total_actual_photons::<N, T>,
                 )
                     .chain()

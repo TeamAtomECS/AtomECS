@@ -4,6 +4,7 @@
 //! value. Joining copies the functions into one module, points their arguments at shared variables, and writes WGSL
 //! for the main function: it loads an atom's values, calls each function in turn (looping over lasers where needed),
 //! and stores what they wrote.
+use super::register_plan;
 use crate::record::{Condition, Key, Stage};
 use naga::{
     valid::{Capabilities, GlobalUse, ValidationFlags, Validator},
@@ -538,21 +539,14 @@ impl Library {
         );
 
         // What must be loaded for each atom, and what must be stored
-        let (mut load, mut sure, mut written) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-        for i in 0..stages.len() {
-            let maybe = applies[i].is_some() || stages[i].over.is_some();
-            for (d, r, w) in access(i).filter(|x| is(&x.0, atom)) {
-                if (r || (w && maybe)) && !sure.contains(&d) {
-                    load.insert(d);
-                }
-                if w {
-                    written.insert(d);
-                    if !maybe {
-                        sure.insert(d);
-                    }
-                }
-            }
-        }
+        let uses: Vec<_> = (0..stages.len())
+            .map(|i| register_plan::Uses {
+                values: access(i).filter(|x| is(&x.0, atom)).collect(),
+                clear: stages[i].clear,
+            })
+            .collect();
+        let register_plan::Plan { load, store } = register_plan::plan(&uses);
+        let mut written: BTreeSet<Data> = store.keys().copied().collect();
         for d in load.union(&written) {
             bind(
                 Buf::Data(*d),
@@ -750,10 +744,15 @@ impl Library {
             .iter()
             .map(|d| format!("  {0} = buf_{0}[i];\n", name(d)))
             .collect();
-        let s: String = written
+        let s: String = store
             .iter()
-            .filter(|d| is(d, atom))
-            .map(|d| format!("  buf_{0}[i] = {0};\n", name(d)))
+            .map(|(d, guard)| {
+                let set = format!("buf_{0}[i] = {0};", name(d));
+                match guard.and_then(|g| applies[g].as_ref()) {
+                    Some(c) => format!("  if {c} {{ {set} }}\n"),
+                    None => format!("  {set}\n"),
+                }
+            })
             .collect();
         wgsl += &format!("\n@compute @workgroup_size(256)\nfn main(@builtin(global_invocation_id) id: vec3<u32>) {{\n  let i = id.x;\n  if i >= arrayLength(&has_b) / {HAS_WORDS}u {{ return; }}\n  if (has_b[i * {HAS_WORDS}u] & 1u) == 0u {{ return; }}\n{l}{body}{s}}}\n");
         Joined {

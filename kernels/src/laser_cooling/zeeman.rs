@@ -1,5 +1,6 @@
 //! Shift in an atom's transition frequency due to a magnetic field (zeeman effect)
 use super::transition::TransitionComponent;
+use crate::clear::Clearable;
 use crate::constant::working::HBAR;
 use crate::magnetic::MagneticFieldSampler;
 use crate::per_atom::{gpu_component, per_atom};
@@ -14,7 +15,7 @@ cpu! {
 
 /// Represents the (angular) Zeeman shift of the atom depending on the magnetic field it experiences
 #[gpu_component]
-#[derive(Clone, Copy, Serialize, Component)]
+#[derive(Clone, Copy, Serialize, Component, Default, Clearable)]
 pub struct ZeemanShiftSampler<T>
 where
     T: TransitionComponent,
@@ -31,21 +32,6 @@ where
     phantom: PhantomData<T>,
 }
 
-cpu! {
-    impl<T> Default for ZeemanShiftSampler<T>
-    where
-        T: TransitionComponent,
-    {
-        fn default() -> Self {
-            ZeemanShiftSampler::<T> {
-                sigma_plus: f64::NAN,
-                sigma_minus: f64::NAN,
-                sigma_pi: f64::NAN,
-                phantom: PhantomData,
-            }
-        }
-    }
-}
 
 /// Calculates the Zeeman shift for each atom.
 #[per_atom(filter = With<T>)]

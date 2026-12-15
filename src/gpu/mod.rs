@@ -30,6 +30,7 @@
 //! [Gpu::syncs] lists where the CPU waits for the GPU, and why, and [Gpu::log] the functions in each kernel. Set
 //! `ATOMECS_GPU_WGSL` to a directory to save each kernel's WGSL there.
 mod join;
+mod register_plan;
 mod sync;
 
 use crate::record::{slot, Column, GpuQueue, Key, Op, Stage};

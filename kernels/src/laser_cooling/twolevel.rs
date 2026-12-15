@@ -2,6 +2,7 @@
 
 use super::rate::TotalRateCoefficient;
 use super::transition::TransitionComponent;
+use crate::clear::Clearable;
 use crate::per_atom::{gpu_component, per_atom};
 #[allow(unused_imports)]
 use crate::real::{self, *, Real, Vector3};
@@ -15,7 +16,7 @@ cpu! {
 
 /// Represents the steady-state population density of the excited state and ground state for a given atomic transition.
 #[gpu_component]
-#[derive(Deserialize, Serialize, Clone, Copy, Component)]
+#[derive(Deserialize, Serialize, Clone, Copy, Component, Default, Clearable)]
 pub struct TwoLevelPopulation<T>
 where
     T: TransitionComponent,
@@ -34,18 +35,6 @@ cpu! {
     {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             write!(f, "g:{},e:{}", self.ground, self.excited)
-        }
-    }
-    impl<T> Default for TwoLevelPopulation<T>
-    where
-        T: TransitionComponent,
-    {
-        fn default() -> Self {
-            TwoLevelPopulation {
-                ground: f64::NAN,
-                excited: f64::NAN,
-                marker: PhantomData,
-            }
         }
     }
     impl<T> TwoLevelPopulation<T>

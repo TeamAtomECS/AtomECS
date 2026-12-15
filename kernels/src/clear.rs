@@ -15,7 +15,9 @@ pub trait Clearable {
 pub use atomecs_macros::Clearable;
 
 /// Sets each atom's `T` to [Clearable::cleared].
-#[per_atom]
+///
+/// The GPU backend knows that this sets every atom's `T` without looking at it, so it does not load the old value.
+#[per_atom(clear)]
 pub fn clear_values<T: Clearable>(value: &mut T) {
     *value = T::cleared();
 }
