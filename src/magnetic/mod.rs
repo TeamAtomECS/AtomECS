@@ -6,7 +6,7 @@ use nalgebra::{Matrix3, Vector3};
 use crate::{
     gravity::apply_gravitational_forces,
     initiate::NewlyCreated,
-    clear::clear_values,
+    clear::{clear_values, Clearable},
     integrator::AtomECSBatchStrategy,
     schedule::{configure_simulation_sets, SimulationSet},
 };
@@ -20,7 +20,8 @@ pub mod uniform;
 use std::fmt;
 
 /// A component that stores the magnetic field at an entity's location.
-#[derive(Copy, Clone, Component)]
+/// Cleared at the start of each step, before the fields add to it.
+#[derive(Copy, Clone, Component, Clearable)]
 pub struct MagneticFieldSampler {
     /// Vector representing the magnetic field components along x,y,z in units of Tesla.
     pub field: Vector3<f64>,
@@ -65,8 +66,6 @@ impl Default for MagneticFieldSampler {
     }
 }
 
-// Cleared each step, before the fields add to it.
-crate::clear_to_default!(MagneticFieldSampler);
 
 /// System that calculates the magnitude of the magnetic field.
 ///
