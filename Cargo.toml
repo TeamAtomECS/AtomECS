@@ -14,8 +14,12 @@ readme = "README.md"
 keywords = ["physics", "cold-atoms", "amop", "laser-cooling", "ecs"]
 resolver = "2"
 
+[workspace]
+members = ["kernels", "macros"]
+default-members = [".", "kernels", "macros"]
+
 [dependencies]
-atomecs-derive = "0.1.0"
+atomecs-kernels = { version = "0.1.0", path = "kernels" }
 # `multi_threaded` is opt-in when default features are disabled; without it `par_iter` runs on a single thread.
 bevy = { version = "0.20.1", default-features = false, features = ["bevy_log", "multi_threaded"] }
 nalgebra = { version = "0.33.2", features = ["serde-serialize"] }

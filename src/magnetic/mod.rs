@@ -1,121 +1,18 @@
 //! Magnetic fields and zeeman shift
 
 use bevy::prelude::*;
-use nalgebra::{Matrix3, Vector3};
 
 use crate::{
     gravity::apply_gravitational_forces,
     initiate::NewlyCreated,
-    integrator::AtomECSBatchStrategy,
     schedule::{configure_simulation_sets, SimulationSet},
 };
 
 pub mod analytic;
-pub mod force;
 pub mod grid;
-pub mod quadrupole;
 pub mod top;
-pub mod uniform;
-use std::fmt;
-
-/// A component that stores the magnetic field at an entity's location.
-#[derive(Copy, Clone, Component)]
-pub struct MagneticFieldSampler {
-    /// Vector representing the magnetic field components along x,y,z in units of Tesla.
-    pub field: Vector3<f64>,
-
-    /// Magnitude of the magnetic field in units of Tesla
-    pub magnitude: f64,
-
-    /// Local gradient of the magnitude of the magnetic field in T/m
-    pub gradient: Vector3<f64>,
-
-    ///Local jacobian of magnetic field
-    pub jacobian: Matrix3<f64>,
-}
-impl MagneticFieldSampler {
-    pub fn tesla(b_field: Vector3<f64>) -> Self {
-        MagneticFieldSampler {
-            field: b_field,
-            magnitude: b_field.norm(),
-            gradient: Vector3::new(0.0, 0.0, 0.0),
-            jacobian: Matrix3::zeros(),
-        }
-    }
-}
-impl fmt::Display for MagneticFieldSampler {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "({:?},{:?},{:?})",
-            self.field[0], self.field[1], self.field[2]
-        )
-    }
-}
-
-impl Default for MagneticFieldSampler {
-    fn default() -> Self {
-        MagneticFieldSampler {
-            field: Vector3::new(0.0, 0.0, 0.0),
-            magnitude: 0.0,
-            gradient: Vector3::new(0.0, 0.0, 0.0),
-            jacobian: Matrix3::zeros(),
-        }
-    }
-}
-
-/// System that clears the magnetic field samplers each frame.
-fn clear_magnetic_field_sampler(
-    mut query: Query<&mut MagneticFieldSampler>,
-    batch_strategy: Res<AtomECSBatchStrategy>,
-) {
-    query
-        .par_iter_mut()
-        .batching_strategy(batch_strategy.0.clone())
-        .for_each(|mut sampler| {
-            sampler.magnitude = 0.;
-            sampler.field = Vector3::new(0.0, 0.0, 0.0);
-            sampler.gradient = Vector3::new(0.0, 0.0, 0.0);
-            sampler.jacobian = Matrix3::zeros();
-        });
-}
-
-/// System that calculates the magnitude of the magnetic field.
-///
-/// The magnetic field magnitude is frequently used, so it makes sense to calculate it once and cache the result.
-/// This system runs after all other magnetic field systems.
-pub fn calculate_magnetic_field_magnitude(
-    mut query: Query<&mut MagneticFieldSampler>,
-    batch_strategy: Res<AtomECSBatchStrategy>,
-) {
-    query
-        .par_iter_mut()
-        .batching_strategy(batch_strategy.0.clone())
-        .for_each(|mut sampler| {
-            sampler.magnitude = sampler.field.norm();
-            if sampler.magnitude.is_nan() {
-                sampler.magnitude = 0.0;
-            }
-        });
-}
-
-/// Calculates the gradient of the magnitude of the magnetic field.
-pub(crate) fn calculate_magnetic_field_magnitude_gradient(
-    mut query: Query<&mut MagneticFieldSampler>,
-    batch_strategy: Res<AtomECSBatchStrategy>,
-) {
-    query
-        .par_iter_mut()
-        .batching_strategy(batch_strategy.0.clone())
-        .for_each(|mut sampler| {
-            let mut gradient = Vector3::new(0.0, 0.0, 0.0);
-            for i in 0..3 {
-                gradient[i] =
-                    (1.0 / (sampler.magnitude)) * (sampler.field.dot(&sampler.jacobian.column(i)));
-            }
-            sampler.gradient = gradient;
-        });
-}
+// Includes `force`, `quadrupole` and `uniform`. The module `analytic` above takes the place of the one in `kernels`.
+pub use atomecs_kernels::magnetic::*;
 
 /// Attachs the MagneticFieldSampler component to newly created atoms.
 /// This allows other magnetic Systems to interact with the atom, eg to calculate fields at their location.
@@ -187,9 +84,10 @@ impl Plugin for MagneticsPlugin {
 pub mod tests {
     use super::*;
     use crate::{
-        atom::Position,
+        atom::{Atom, Position},
         integrator::{AtomECSBatchStrategy, Step, Timestep},
     };
+    use nalgebra::Vector3;
 
     #[test]
     fn test_magnetics_plugin() {
@@ -218,7 +116,7 @@ pub mod tests {
             .spawn(Position {
                 pos: Vector3::new(1.0, 1.0, 1.0),
             })
-            .insert(MagneticFieldSampler::default())
+            .insert((Atom, MagneticFieldSampler::default()))
             .id();
 
         app.update();
@@ -261,7 +159,7 @@ pub mod tests {
             .spawn(Position {
                 pos: Vector3::new(2.0, 1.0, -5.0),
             })
-            .insert(MagneticFieldSampler::default())
+            .insert((Atom, MagneticFieldSampler::default()))
             .id();
 
         app.world_mut()

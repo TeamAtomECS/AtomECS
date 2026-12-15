@@ -18,12 +18,8 @@ use bevy::ecs::component::Mutable;
 use crate::integrator::{AtomECSBatchStrategy, Step, Timestep};
 use crate::magnetic::top::rotate_uniform_fields;
 use crate::schedule::{configure_simulation_sets, SimulationSet};
+pub use atomecs_kernels::ramp::Lerp;
 use std::marker::PhantomData;
-
-pub trait Lerp<T> {
-    /// Linearly interpolates from self to b by the given amount (in range 0 to 1).
-    fn lerp(&self, b: &T, amount: f64) -> Self;
-}
 
 #[derive(Component)]
 pub struct Ramp<T>

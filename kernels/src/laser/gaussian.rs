@@ -5,7 +5,6 @@ use nalgebra::Vector3;
 use bevy::prelude::*;
 
 use crate::atom::Position;
-use crate::constant::EXP;
 use crate::constant::PI;
 use crate::maths;
 use crate::ramp::Lerp;
@@ -170,27 +169,24 @@ pub fn get_gaussian_beam_intensity(
                 &beam.direction,
                 frame,
             );
-            let semi_major_axis = 1.0 / (1.0 - beam.ellipticity.powf(2.0)).powf(0.5);
+            let semi_major_axis = 1.0 / (1.0 - beam.ellipticity * beam.ellipticity).sqrt();
 
             // the factor (1.0 / semi_major_axis) is necessary so the overall power of the beam is not changed.
             (
                 z,
-                (1.0 / semi_major_axis) * ((x).powf(2.0) + (y * semi_major_axis).powf(2.0)),
+                (1.0 / semi_major_axis) * (x * x + (y * semi_major_axis) * (y * semi_major_axis)),
             )
         }
         // ellipticity will be ignored (i.e. treated as zero) if no `Frame` is supplied.
         None => {
-            let (distance, z) = maths::get_minimum_distance_line_point(
-                &pos.pos,
-                &beam.intersection,
-                &beam.direction,
-            );
-            (z, distance * distance)
+            let relative = pos.pos - beam.intersection;
+            let z = relative.dot(&beam.direction) / beam.direction.norm();
+            (z, relative.norm_squared() - z * z)
         }
     };
     let power = match mask {
         Some(mask) => {
-            if distance_squared.powf(0.5) < mask.radius {
+            if distance_squared < mask.radius * mask.radius {
                 0.0
             } else {
                 beam.power
@@ -198,11 +194,10 @@ pub fn get_gaussian_beam_intensity(
         }
         None => beam.power,
     };
-    power / PI / beam.e_radius.powf(2.0) / (1.0 + (z / beam.rayleigh_range).powf(2.0))
-        * EXP.powf(
-            -distance_squared
-                / (beam.e_radius.powf(2.0) * (1. + (z / beam.rayleigh_range).powf(2.0))),
-        )
+    // The beam widens away from its waist.
+    let z_scaled = z / beam.rayleigh_range;
+    let area = beam.e_radius * beam.e_radius * (1.0 + z_scaled * z_scaled);
+    power / PI / area * (-distance_squared / area).exp()
 }
 /// Computes the rayleigh range for a given beam and wavelength
 pub fn calculate_rayleigh_range(wavelength: &f64, e_radius: &f64) -> f64 {
@@ -219,19 +214,19 @@ pub fn get_gaussian_beam_intensity_gradient(
     let rela_coord = pos.pos - beam.intersection;
 
     // ellipticity treatment
-    let semi_major_axis = 1.0 / (1.0 - beam.ellipticity.powf(2.0)).powf(0.5);
+    let semi_major_axis = 1.0 / (1.0 - beam.ellipticity * beam.ellipticity).sqrt();
 
-    let x = rela_coord.dot(&reference_frame.x_vector) / semi_major_axis.powf(0.5);
-    let y = rela_coord.dot(&reference_frame.y_vector) * semi_major_axis.powf(0.5);
+    let x = rela_coord.dot(&reference_frame.x_vector) / semi_major_axis.sqrt();
+    let y = rela_coord.dot(&reference_frame.y_vector) * semi_major_axis.sqrt();
     let z = rela_coord.dot(&beam.direction);
 
-    let spot_size_squared =
-        2.0 * beam.e_radius.powf(2.0) * (1. + (z / beam.rayleigh_range).powf(2.0));
+    let z_scaled = z / beam.rayleigh_range;
+    let spot_size_squared = 2.0 * beam.e_radius * beam.e_radius * (1. + z_scaled * z_scaled);
     let vector = -4. * (reference_frame.x_vector * x + reference_frame.y_vector * y)
-        + beam.direction * z / (beam.rayleigh_range.powf(2.0) + z.powf(2.0))
-            * (-2.0 * spot_size_squared + 4. * (x.powf(2.0) + y.powf(2.0)));
+        + beam.direction * z / (beam.rayleigh_range * beam.rayleigh_range + z * z)
+            * (-2.0 * spot_size_squared + 4. * (x * x + y * y));
     let intensity = 2. * beam.power / PI / spot_size_squared
-        * EXP.powf(-2. * (x.powf(2.0) + y.powf(2.0)) / spot_size_squared);
+        * (-2. * (x * x + y * y) / spot_size_squared).exp();
 
     intensity / spot_size_squared * vector
 }
@@ -240,6 +235,7 @@ pub fn get_gaussian_beam_intensity_gradient(
 pub mod tests {
 
     use super::*;
+    use crate::constant::EXP;
     use crate::constant::PI;
     use assert_approx_eq::assert_approx_eq;
     use nalgebra::Vector3;

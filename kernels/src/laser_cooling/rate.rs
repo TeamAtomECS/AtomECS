@@ -2,15 +2,15 @@
 
 extern crate serde;
 
+use crate::laser::intensity::LaserIntensitySampler;
+use crate::laser_cooling::sampler::LaserDetuningSampler;
+use crate::per_atom::{per_atom, Linked, PerOther};
 use std::marker::PhantomData;
 
 use super::transition::{TransitionComponent, TransitionStatus};
 use super::CoolingLight;
-use crate::integrator::AtomECSBatchStrategy;
 use crate::laser::gaussian::GaussianBeam;
 use crate::laser::index::LaserIndex;
-use crate::laser::intensity::LaserIntensitySamplers;
-use crate::laser_cooling::sampler::LaserDetuningSamplers;
 use crate::magnetic::MagneticFieldSampler;
 use bevy::prelude::*;
 use serde::Serialize;
@@ -38,16 +38,12 @@ where
     }
 }
 
-/// Component that holds a Vector of `RateCoefficient`
-#[derive(Clone, Copy, Serialize, Component)]
-pub struct RateCoefficients<T, const N: usize>
-where
-    T: TransitionComponent,
-{
-    /// Vector of `RateCoefficient` where each entry corresponds to a different CoolingLight entity
-    #[serde(with = "serde_arrays")]
-    pub contents: [RateCoefficient<T>; N],
+impl<T: TransitionComponent> PerOther for RateCoefficient<T> {
+    type Index = LaserIndex;
 }
+
+/// Component that holds a [RateCoefficient] for each laser.
+pub type RateCoefficients<T, const N: usize> = Linked<RateCoefficient<T>, N>;
 
 /// Calculates the TwoLevel approach rate coefficients for all atoms for all
 /// CoolingLight entities
@@ -59,68 +55,69 @@ where
 /// field vector. For fully polarized CoolingLight all projection pre-factors add up to 1.
 ///
 /// The rates are zero if the transition is disabled, see [TransitionStatus].
-pub fn calculate_rate_coefficients<const N: usize, T>(
-    laser_query: Query<(&CoolingLight, &LaserIndex, &GaussianBeam)>,
-    mut atom_query: Query<
-        (
-            &LaserDetuningSamplers<T, N>,
-            &LaserIntensitySamplers<N>,
-            &MagneticFieldSampler,
-            &TransitionStatus<T>,
-            &mut RateCoefficients<T, N>,
-        ),
-        With<T>,
-    >,
-    batch_strategy: Res<AtomECSBatchStrategy>,
-) where
+#[per_atom(filter = With<T>)]
+pub fn calculate_rate_coefficients<T: TransitionComponent>(
+    #[other] cooling: &CoolingLight,
+    #[other] gaussian: &GaussianBeam,
+    #[linked] detuning: &LaserDetuningSampler<T>,
+    #[linked] intensity: &LaserIntensitySampler,
+    bfield: &MagneticFieldSampler,
+    status: &TransitionStatus<T>,
+    #[linked] rate: &mut RateCoefficient<T>,
+) {
+    if !status.enabled {
+        rate.rate = 0.0;
+        return;
+    }
+
+    // A field this weak has no direction. This avoids dividing by zero.
+    let costheta = if bfield.field.norm_squared() < (10.0 * f64::EPSILON) {
+        0.0
+    } else {
+        gaussian
+            .direction
+            .normalize()
+            .dot(&bfield.field.normalize())
+    };
+
+    let prefactor = T::rate_prefactor() * intensity.intensity;
+    let gamma = T::gamma();
+
+    let scatter1 = 0.25 * (cooling.polarization as f64 * costheta + 1.).powi(2) * prefactor
+        / (detuning.detuning_sigma_plus.powi(2) + (gamma / 2.0).powi(2));
+
+    let scatter2 = 0.25 * (cooling.polarization as f64 * costheta - 1.).powi(2) * prefactor
+        / (detuning.detuning_sigma_minus.powi(2) + (gamma / 2.0).powi(2));
+
+    let scatter3 = 0.5 * (1. - costheta.powi(2)) * prefactor
+        / (detuning.detuning_pi.powi(2) + (gamma / 2.0).powi(2));
+    rate.rate = scatter1 + scatter2 + scatter3;
+}
+
+/// The sum of the [RateCoefficient]s of all cooling lasers, for one atom.
+#[derive(Clone, Copy, Default, Serialize, Component)]
+pub struct TotalRateCoefficient<T>
+where
     T: TransitionComponent,
 {
-    // First set all rate coefficients to zero.
-    atom_query
-        .par_iter_mut()
-        .batching_strategy(batch_strategy.0.clone())
-        .for_each(|(_, _, _, _, mut rates)| {
-            rates.contents = [RateCoefficient::default(); N];
-        });
+    /// total rate in Hz
+    pub rate: f64,
+    phantom: PhantomData<T>,
+}
 
-    // Then calculate for each laser.
-    for (cooling, index, gaussian) in laser_query.iter() {
-        atom_query
-            .par_iter_mut()
-            .batching_strategy(batch_strategy.0.clone())
-            .for_each(|(detunings, intensities, bfield, status, mut rates)| {
-                if !status.enabled {
-                    rates.contents[index.index].rate = 0.0;
-                    return;
-                }
+/// Sets the total rate to zero, before [add_to_total_rate] adds each laser.
+#[per_atom(filter = With<T>)]
+pub fn clear_total_rate<T: TransitionComponent>(total: &mut TotalRateCoefficient<T>) {
+    total.rate = 0.0;
+}
 
-                let beam_direction_vector = gaussian.direction.normalize();
-                let costheta = if bfield.field.norm_squared() < (10.0 * f64::EPSILON) {
-                    0.0
-                } else {
-                    beam_direction_vector
-                        .normalize()
-                        .dot(&bfield.field.normalize())
-                };
-
-                let prefactor = T::rate_prefactor() * intensities.contents[index.index].intensity;
-                let gamma = T::gamma();
-
-                let scatter1 =
-                    0.25 * (cooling.polarization as f64 * costheta + 1.).powi(2) * prefactor
-                        / (detunings.contents[index.index].detuning_sigma_plus.powi(2)
-                            + (gamma / 2.0).powi(2));
-
-                let scatter2 =
-                    0.25 * (cooling.polarization as f64 * costheta - 1.).powi(2) * prefactor
-                        / (detunings.contents[index.index].detuning_sigma_minus.powi(2)
-                            + (gamma / 2.0).powi(2));
-
-                let scatter3 = 0.5 * (1. - costheta.powi(2)) * prefactor
-                    / (detunings.contents[index.index].detuning_pi.powi(2) + (gamma / 2.0).powi(2));
-                rates.contents[index.index].rate = scatter1 + scatter2 + scatter3;
-            });
-    }
+/// Adds the rate of each cooling laser to the [TotalRateCoefficient].
+#[per_atom(filter = With<T>, other_filter = With<CoolingLight>)]
+pub fn add_to_total_rate<T: TransitionComponent>(
+    #[linked] rate: &RateCoefficient<T>,
+    total: &mut TotalRateCoefficient<T>,
+) {
+    total.rate += rate.rate;
 }
 
 #[cfg(test)]
@@ -128,16 +125,15 @@ pub mod tests {
 
     use super::*;
 
-    use crate::laser::index::LaserIndex;
     use crate::laser_cooling::transition::AtomicTransition;
-    use crate::laser_cooling::CoolingLight;
     use crate::species::Strontium88_461;
     use assert_approx_eq::assert_approx_eq;
     use nalgebra::{Matrix3, Vector3};
 
-    use crate::laser::intensity::{LaserIntensitySampler, LaserIntensitySamplers};
-    use crate::laser_cooling::sampler::{LaserDetuningSampler, LaserDetuningSamplers};
-    use crate::magnetic::MagneticFieldSampler;
+    use crate::atom::Atom;
+    use crate::integrator::AtomECSBatchStrategy;
+    use crate::laser::intensity::LaserIntensitySamplers;
+    use crate::laser_cooling::sampler::LaserDetuningSamplers;
 
     const LASER_COUNT: usize = 4;
 
@@ -182,6 +178,7 @@ pub mod tests {
             .insert(LaserIntensitySamplers {
                 contents: [LaserIntensitySampler { intensity }; LASER_COUNT],
             })
+            .insert(Atom)
             .insert(Strontium88_461)
             .insert(MagneticFieldSampler {
                 field,
@@ -216,5 +213,58 @@ pub mod tests {
             scatter1 + scatter2 + scatter3,
             1e-5_f64
         );
+    }
+
+    /// Only cooling lasers count towards the total rate.
+    #[test]
+    fn test_total_rate() {
+        let mut app = App::new();
+        app.insert_resource(AtomECSBatchStrategy::default());
+        for index in [0, 2] {
+            app.world_mut().spawn((
+                CoolingLight {
+                    polarization: 1,
+                    wavelength: 461e-9,
+                },
+                LaserIndex {
+                    index,
+                    initiated: true,
+                },
+            ));
+        }
+        app.world_mut().spawn(LaserIndex {
+            index: 1,
+            initiated: true,
+        });
+
+        let mut rates = RateCoefficients::<Strontium88_461, LASER_COUNT>::default();
+        for (i, rate) in rates.contents.iter_mut().enumerate() {
+            rate.rate = 10f64.powi(i as i32);
+        }
+        let atom = app
+            .world_mut()
+            .spawn((
+                Atom,
+                Strontium88_461,
+                rates,
+                TotalRateCoefficient::<Strontium88_461>::default(),
+            ))
+            .id();
+        app.add_systems(
+            Update,
+            (
+                clear_total_rate::<Strontium88_461>,
+                add_to_total_rate::<LASER_COUNT, Strontium88_461>,
+            )
+                .chain(),
+        );
+        // Run twice, to check that the total is cleared between steps.
+        app.update();
+        app.update();
+        let total = app
+            .world()
+            .get::<TotalRateCoefficient<Strontium88_461>>(atom)
+            .unwrap();
+        assert_eq!(total.rate, 101.0);
     }
 }

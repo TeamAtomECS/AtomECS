@@ -5,10 +5,10 @@
 //! must depend on the magnetics_gradient system.
 #![allow(non_snake_case)]
 
+use crate::per_atom::per_atom;
 use super::MagneticFieldSampler;
 use crate::atom::Force;
 use crate::constant;
-use crate::integrator::AtomECSBatchStrategy;
 use bevy::prelude::*;
 
 /// Component that represents the magnetic dipole moment of an atom.
@@ -18,21 +18,19 @@ pub struct MagneticDipole {
     pub mFgF: f64,
 }
 
+#[per_atom]
 pub fn apply_magnetic_forces(
-    mut query: Query<(&mut Force, &MagneticFieldSampler, &MagneticDipole)>,
-    batch_strategy: Res<AtomECSBatchStrategy>,
+    sampler: &MagneticFieldSampler,
+    dipole: &MagneticDipole,
+    force: &mut Force,
 ) {
-    query
-        .par_iter_mut()
-        .batching_strategy(batch_strategy.0.clone())
-        .for_each(|(mut force, sampler, dipole)| {
-            let dipole_force = -dipole.mFgF * constant::BOHRMAG * sampler.gradient;
-            force.force += dipole_force;
-        })
+    force.force += -dipole.mFgF * constant::BOHRMAG * sampler.gradient;
 }
 
 #[cfg(test)]
 pub mod tests {
+    use crate::atom::Atom;
+    use crate::integrator::AtomECSBatchStrategy;
     use super::*;
     use assert_approx_eq::assert_approx_eq;
     extern crate nalgebra;
@@ -53,6 +51,7 @@ pub mod tests {
                 gradient: Vector3::new(1.0, -0.5, 2.0),
                 jacobian: Matrix3::zeros(),
             })
+            .insert(Atom)
             .insert(MagneticDipole { mFgF: 0.5 })
             .insert(Force::default())
             .id();

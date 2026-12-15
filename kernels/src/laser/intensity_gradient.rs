@@ -2,10 +2,10 @@
 //!
 //! Gradients are currently only calculated for beams marked as [DipoleLight](DipoleLight.struct.html).
 
+use crate::per_atom::{per_atom, Linked, PerOther};
 use bevy::prelude::*;
 
 use crate::atom::Position;
-use crate::integrator::AtomECSBatchStrategy;
 use crate::laser::frame::Frame;
 use crate::laser::gaussian::{get_gaussian_beam_intensity_gradient, GaussianBeam};
 use crate::laser::index::LaserIndex;
@@ -27,12 +27,12 @@ impl Default for LaserIntensityGradientSampler {
     }
 }
 
-/// Component that holds a list of `LaserIntensityGradientSampler`s
-#[derive(Component)]
-pub struct LaserIntensityGradientSamplers<const N: usize> {
-    /// List of laser gradient samplers
-    pub contents: [LaserIntensityGradientSampler; N],
+impl PerOther for LaserIntensityGradientSampler {
+    type Index = LaserIndex;
 }
+
+/// Component that holds a [LaserIntensityGradientSampler] for each laser.
+pub type LaserIntensityGradientSamplers<const N: usize> = Linked<LaserIntensityGradientSampler, N>;
 
 /// Calculates the intensity gradient of each laser beam. The result is stored in the `LaserIntensityGradientSamplers` .
 ///
@@ -41,26 +41,20 @@ pub struct LaserIntensityGradientSamplers<const N: usize> {
 /// `Frame` to account for different ellipiticies in the future.
 /// The result is stored in the `LaserIntensityGradientSamplers` component that each
 /// atom is associated with.
-pub fn sample_gaussian_laser_intensity_gradient<const N: usize, FilterT>(
-    laser_query: Query<(&LaserIndex, &GaussianBeam, &Frame), With<FilterT>>,
-    mut sampler_query: Query<(&mut LaserIntensityGradientSamplers<N>, &Position)>,
-    batch_strategy: Res<AtomECSBatchStrategy>,
-) where
-    FilterT: Component + Send + Sync,
-{
-    for (index, beam, frame) in laser_query.iter() {
-        sampler_query
-            .par_iter_mut()
-            .batching_strategy(batch_strategy.0.clone())
-            .for_each(|(mut sampler, pos)| {
-                sampler.contents[index.index].gradient =
-                    get_gaussian_beam_intensity_gradient(beam, pos, frame);
-            });
-    }
+#[per_atom(other_filter = With<FilterT>)]
+pub fn sample_gaussian_laser_intensity_gradient<FilterT: Component>(
+    #[other] beam: &GaussianBeam,
+    #[other] frame: &Frame,
+    position: &Position,
+    #[linked] sampler: &mut LaserIntensityGradientSampler,
+) {
+    sampler.gradient = get_gaussian_beam_intensity_gradient(beam, position, frame);
 }
 
 #[cfg(test)]
 pub mod tests {
+    use crate::atom::Atom;
+    use crate::integrator::AtomECSBatchStrategy;
     use super::*;
     use assert_approx_eq::assert_approx_eq;
     use nalgebra::Vector3;
@@ -102,6 +96,7 @@ pub mod tests {
             .spawn(Position {
                 pos: Vector3::new(10.0e-6, 0.0, 30.0e-6),
             })
+            .insert(Atom)
             .insert(LaserIntensityGradientSamplers {
                 contents: [LaserIntensityGradientSampler::default(); 1],
             })
@@ -180,6 +175,7 @@ pub mod tests {
             .spawn(Position {
                 pos: Vector3::new(20.0e-6, 20.0e-6, 20.0e-6),
             })
+            .insert(Atom)
             .insert(LaserIntensityGradientSamplers {
                 contents: [LaserIntensityGradientSampler::default(); 1],
             })

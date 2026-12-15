@@ -1,8 +1,8 @@
 //! Calculation of the steady-state twolevel populations
 
-use crate::integrator::AtomECSBatchStrategy;
 
-use super::{rate::RateCoefficients, sampler_masks::CoolingLaserSamplerMasks};
+use super::rate::TotalRateCoefficient;
+use crate::per_atom::per_atom;
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::{fmt, marker::PhantomData};
@@ -61,32 +61,14 @@ where
     }
 }
 
-/// Calculates the TwoLevelPopulation from the natural linewidth and the `RateCoefficients`
-pub fn calculate_two_level_population<const N: usize, T: TransitionComponent>(
-    mut atom_query: Query<
-        (
-            &mut TwoLevelPopulation<T>,
-            &CoolingLaserSamplerMasks<N>,
-            &RateCoefficients<T, N>,
-        ),
-        With<T>,
-    >,
-    batch_strategy: Res<AtomECSBatchStrategy>,
+/// Calculates the TwoLevelPopulation from the natural linewidth and the [TotalRateCoefficient]
+#[per_atom(filter = With<T>)]
+pub fn calculate_two_level_population<T: TransitionComponent>(
+    total: &TotalRateCoefficient<T>,
+    twolevel: &mut TwoLevelPopulation<T>,
 ) {
-    atom_query
-        .par_iter_mut()
-        .batching_strategy(batch_strategy.0.clone())
-        .for_each(|(mut twolevel, mask, rates)| {
-            let mut sum_rates: f64 = 0.;
-
-            for count in 0..rates.contents.len() {
-                if mask.contents[count].filled {
-                    sum_rates += rates.contents[count].rate;
-                }
-            }
-            twolevel.excited = sum_rates / (T::gamma() + 2. * sum_rates);
-            twolevel.calculate_ground_state();
-        });
+    twolevel.excited = total.rate / (T::gamma() + 2. * total.rate);
+    twolevel.calculate_ground_state();
 }
 
 #[cfg(test)]
@@ -94,98 +76,45 @@ pub mod tests {
 
     use super::*;
     use crate::{
-        laser_cooling::{
-            rate::RateCoefficient, sampler_masks::CoolingLaserSamplerMask,
-            transition::AtomicTransition,
-        },
+        atom::Atom, integrator::AtomECSBatchStrategy, laser_cooling::transition::AtomicTransition,
         species::Strontium88_461,
     };
     use assert_approx_eq::assert_approx_eq;
 
-    const LASER_COUNT: usize = 4;
+    fn excited(total_rate: f64) -> f64 {
+        let mut app = App::new();
+        app.insert_resource(AtomECSBatchStrategy::default());
+        let mut total = TotalRateCoefficient::<Strontium88_461>::default();
+        total.rate = total_rate;
+        let atom = app
+            .world_mut()
+            .spawn((
+                Atom,
+                Strontium88_461,
+                total,
+                TwoLevelPopulation::<Strontium88_461>::default(),
+            ))
+            .id();
+        app.add_systems(Update, calculate_two_level_population::<Strontium88_461>);
+        app.update();
+        app.world()
+            .get::<TwoLevelPopulation<Strontium88_461>>(atom)
+            .unwrap()
+            .excited
+    }
 
     #[test]
     fn test_calculate_twolevel_population_system() {
-        let mut app = App::new();
-        app.insert_resource(AtomECSBatchStrategy::default());
-
-        // this test runs with two lasers only and we have to tell this the mask
-        let mut active_lasers = [CoolingLaserSamplerMask { filled: false }; LASER_COUNT];
-        active_lasers[0] = CoolingLaserSamplerMask { filled: true };
-        active_lasers[1] = CoolingLaserSamplerMask { filled: true };
-
-        let mut rc = RateCoefficient::<Strontium88_461>::default();
-        rc.rate = 1_000_000.0;
-
-        let atom1 = app
-            .world_mut()
-            .spawn(RateCoefficients {
-                contents: [rc; LASER_COUNT],
-            })
-            .insert(Strontium88_461)
-            .insert(CoolingLaserSamplerMasks {
-                contents: active_lasers,
-            })
-            .insert(TwoLevelPopulation::<Strontium88_461>::default())
-            .id();
-
-        app.add_systems(Update, calculate_two_level_population::<LASER_COUNT, Strontium88_461>);
-        app.update();
-
-        let mut sum_rates = 0.0;
-
-        for active_laser in active_lasers.iter().take(LASER_COUNT) {
-            if active_laser.filled {
-                sum_rates += 1_000_000.0;
-            }
-        }
-
+        let rate = 2_000_000.0;
         assert_approx_eq!(
-            app.world()
-                .entity(atom1)
-                .get::<TwoLevelPopulation::<Strontium88_461>>()
-                .expect("entity not found")
-                .excited,
-            sum_rates / (Strontium88_461::gamma() + 2.0 * sum_rates),
+            excited(rate),
+            rate / (Strontium88_461::gamma() + 2.0 * rate),
             1e-5_f64
         );
     }
 
     #[test]
     fn test_popn_high_intensity_limit() {
-        let mut app = App::new();
-        app.insert_resource(AtomECSBatchStrategy::default());
-        // this test runs with two lasers only and we have to tell this the mask
-        let mut active_lasers = [CoolingLaserSamplerMask { filled: true }; LASER_COUNT];
-        active_lasers[0] = CoolingLaserSamplerMask { filled: true };
-        active_lasers[1] = CoolingLaserSamplerMask { filled: true };
-
-        let mut rc = RateCoefficient::<Strontium88_461>::default();
-        rc.rate = 1.0e10;
-
-        let atom1 = app
-            .world_mut()
-            .spawn(RateCoefficients {
-                contents: [rc; LASER_COUNT],
-            })
-            .insert(Strontium88_461)
-            .insert(CoolingLaserSamplerMasks {
-                contents: active_lasers,
-            })
-            .insert(TwoLevelPopulation::<Strontium88_461>::default())
-            .id();
-
-        app.add_systems(Update, calculate_two_level_population::<LASER_COUNT, Strontium88_461>);
-        app.update();
-
-        assert_approx_eq!(
-            app.world()
-                .entity(atom1)
-                .get::<TwoLevelPopulation::<Strontium88_461>>()
-                .expect("entity not found")
-                .excited,
-            0.5,
-            0.01
-        );
+        assert_approx_eq!(excited(4.0e10), 0.5, 0.01);
     }
 }

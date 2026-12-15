@@ -1,7 +1,7 @@
 //! Handles indexes for laser beams.
 //!
 
-use super::cache::panic_too_many_lasers;
+use crate::per_atom::OtherIndex;
 use bevy::prelude::*;
 
 /// An index that uniquely identifies a laser entity.
@@ -16,6 +16,11 @@ pub struct LaserIndex {
     pub index: usize,
     pub initiated: bool,
 }
+impl OtherIndex for LaserIndex {
+    fn index(&self) -> usize {
+        self.index
+    }
+}
 
 /// Assigns a unique [LaserIndex] to each laser.
 ///
@@ -29,7 +34,11 @@ pub fn index_lasers<const N: usize>(mut query: Query<&mut LaserIndex>) {
         }
     }
     if query.iter().len() > N {
-        panic_too_many_lasers::<N>();
+        panic!(
+            "There are more than {} lasers in the simulation. Increase the beam limit `N` of `LaserPlugin::<N>`, \
+             and of any other plugins which use it.",
+            N
+        );
     }
     if need_to_assign_indices {
         for mut index in query.iter_mut() {
