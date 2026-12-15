@@ -114,6 +114,8 @@ pub struct Counts {
     pub waited: std::time::Duration,
     /// Time spent sending work to the GPU, including waits
     pub flushing: std::time::Duration,
+    /// Bytes of each atom read and written by the last kernel, besides presence bits
+    pub bytes_per_atom: (usize, usize),
 }
 
 /// The GPU, and its copy of the atoms.
@@ -780,6 +782,12 @@ impl Gpu {
         );
         self.submit(e);
         self.counts.dispatched += 1;
+        let size = |d: &Data| self.columns.get(d).map_or(0, |c| c.size);
+        let atom = |d: &&Data| matches!(d.0, Key::Atom(_));
+        self.counts.bytes_per_atom = (
+            kernel.joined.loaded.iter().filter(atom).map(size).sum(),
+            kernel.joined.written.iter().filter(atom).map(size).sum(),
+        );
         for d in &kernel.joined.written {
             self.columns.get_mut(d).unwrap().newer = Newer::Gpu;
             if matches!(d.0, Key::Linked(_)) {

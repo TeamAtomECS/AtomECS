@@ -67,8 +67,14 @@ fn main() {
     }
     world.insert_resource(Timestep { delta: 1.0e-6 });
     world.insert_resource(atomecs::random::RandomSeed(seed));
-    world.insert_resource(EmissionForceOption::default());
-    world.insert_resource(ScatteringFluctuationsOption::default());
+    // `ATOMECS_NOISE=off` turns off photon noise, to see what random numbers cost.
+    if std::env::var("ATOMECS_NOISE").as_deref() == Ok("off") {
+        world.insert_resource(EmissionForceOption::Off);
+        world.insert_resource(ScatteringFluctuationsOption::Off);
+    } else {
+        world.insert_resource(EmissionForceOption::default());
+        world.insert_resource(ScatteringFluctuationsOption::default());
+    }
 
     let velocity = Normal::new(0.0, 0.22).unwrap();
     let position = Normal::new(0.0, 1.2e-4).unwrap();
