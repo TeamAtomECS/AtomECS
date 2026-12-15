@@ -1,11 +1,32 @@
 //! Define magnetic fields using grids.
-use crate::magnetic::MagneticFieldSampler;
+use crate::magnetic::{
+    analytic, uniform::UniformMagneticField, MagneticFieldSampler, MagneticSystemsSet,
+    MagneticsPlugin, NO_STEP,
+};
 use crate::{atom::Position, integrator::AtomECSBatchStrategy};
 use bevy::prelude::*;
 use nalgebra::Vector3;
 use serde::{Deserialize, Serialize};
 
-/// Defines a magnetic field using a grid-based representation.
+/// Adds the fields of [PrecalculatedMagneticFieldGrid]s to the [MagneticFieldSampler]. Add it after [MagneticsPlugin].
+pub struct MagneticGridPlugin;
+impl Plugin for MagneticGridPlugin {
+    fn build(&self, app: &mut App) {
+        if !app.is_plugin_added::<MagneticsPlugin>() {
+            panic!("This plugin requires a MagneticsPlugin to be added to the app first.");
+        }
+        app.add_systems(
+            Update,
+            sample_magnetic_grids
+                .in_set(MagneticSystemsSet::SampleFields)
+                .in_set(MagneticSystemsSet::Set)
+                // After the analytic fields, so that rounding is reproducible.
+                .after(analytic::calculate_field_contributions::<UniformMagneticField, NO_STEP>),
+        );
+    }
+}
+
+/// Defines a magnetic field using a grid-based representation. Needs a [MagneticGridPlugin].
 ///
 /// The grid is ordered as a linear array, with elements ordered in priority z,y,x;
 /// items with dz=1 are adjacent in memory.
@@ -54,7 +75,7 @@ impl PrecalculatedMagneticFieldGrid {
     }
 }
 
-/// Samples from the [MagneticFieldGrid] at each [Position] and stores
+/// Samples from the [PrecalculatedMagneticFieldGrid]s at each [Position] and stores
 /// results in the [MagneticFieldSampler]s
 pub fn sample_magnetic_grids(
     grid_query: Query<&PrecalculatedMagneticFieldGrid>,

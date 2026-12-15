@@ -220,7 +220,7 @@ mod tests {
     use crate::dipole::DipolePlugin;
     use crate::laser::gaussian::GaussianBeam;
     use crate::laser::LaserPlugin;
-    use crate::laser_cooling::LaserCoolingPlugin;
+    use crate::laser_cooling::{repump::RepumpPlugin, LaserCoolingPlugin};
     use crate::magnetic::analytic::{AnalyticField, AnalyticFieldPlugin};
     use crate::magnetic::top::UniformFieldRotator;
     use crate::output::file::{FileOutputPlugin, Text};
@@ -281,23 +281,34 @@ mod tests {
     /// change the result.
     #[test]
     fn test_no_ambiguous_systems() {
-        let mut app = build_simulation();
-        add_collisions(&mut app);
-        app.add_plugins(AnalyticFieldPlugin::<UserField<0>, 10_000>::default());
-        app.add_plugins(AnalyticFieldPlugin::<UserField<1>, 10_000>::default());
-        let path = std::env::temp_dir().join(format!("atomecs_ambiguity_{}", std::process::id()));
-        app.add_plugins(FileOutputPlugin::<crate::atom::Velocity, Text>::new(
-            path.to_str().unwrap().to_string(),
-            1,
-        ));
-        app.edit_schedule(Update, |schedule| {
-            schedule.set_build_settings(ScheduleBuildSettings {
-                ambiguity_detection: LogLevel::Error,
-                ..default()
+        // With and without the optional plugins
+        for optional in [false, true] {
+            let mut app = build_simulation();
+            add_collisions(&mut app);
+            app.add_plugins(AnalyticFieldPlugin::<UserField<0>, 10_000>::default());
+            app.add_plugins(AnalyticFieldPlugin::<UserField<1>, 10_000>::default());
+            if optional {
+                app.add_plugins(crate::magnetic::grid::MagneticGridPlugin);
+                app.add_plugins(RepumpPlugin::<Strontium88_461>::new(0.0));
+                app.add_plugins(RepumpPlugin::<Rubidium87_780D2>::new(0.0));
+            }
+            let path = std::env::temp_dir().join(format!(
+                "atomecs_ambiguity_{}_{optional}",
+                std::process::id()
+            ));
+            app.add_plugins(FileOutputPlugin::<crate::atom::Velocity, Text>::new(
+                path.to_str().unwrap().to_string(),
+                1,
+            ));
+            app.edit_schedule(Update, |schedule| {
+                schedule.set_build_settings(ScheduleBuildSettings {
+                    ambiguity_detection: LogLevel::Error,
+                    ..default()
+                });
             });
-        });
-        app.update();
-        std::fs::remove_file(path).unwrap();
+            app.update();
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
     /// Sync points stop all other systems, so a step should not gain more of them by accident.
