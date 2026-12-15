@@ -5,13 +5,15 @@
 //! ```
 //! use atomecs::atom::{Force, Velocity};
 //! use atomecs::integrator::IntegrationPlugin;
-//! use atomecs::per_atom::per_atom;
+//! use atomecs::per_atom::{gpu_component, per_atom};
 //! use atomecs::schedule::SimulationSet;
 //! use bevy::prelude::*;
 //!
-//! #[derive(Resource)]
+//! #[gpu_component]
+//! #[derive(Resource, Clone, Copy)]
 //! struct Drag {
 //!     /// In kg/s
+//!     #[gpu(unit = KILOGRAM / SECOND)]
 //!     coefficient: f64,
 //! }
 //!
@@ -36,10 +38,17 @@
 //! | `x: Res<X>` | A resource. It cannot be changed. |
 //! | `random: &mut Random` | Random numbers, see [crate::random]. |
 //! | `#[other] x: &X` | A component of another entity, such as a laser or a magnetic field. The function runs once for each atom and each of these entities. |
-//! | `#[other] x: Option<&X>` | The same, for a component that some of these entities lack. |
+//! | `#[other] x: Option<X>` | The same, for a component that some of these entities lack. It is taken by value, as GPUs have no null references. |
 //! | `#[linked] x: &X`, `#[linked] x: &mut X` | A value that belongs to an atom *and* a laser, such as the intensity of that laser at the atom. |
 //!
 //! All `#[other]` arguments belong to the same entity, which is never an [Atom](crate::atom::Atom).
+//!
+//! # Components and resources
+//!
+//! The GPU backend runs the same function in a GPU kernel, so every component and resource that it takes must be defined
+//! with [`#[gpu_component]`](gpu_component), as `Drag` is above. It stays an ordinary component, or resource, on the CPU.
+//! `#[gpu(unit = ...)]` gives the SI unit of a field, from those in [crate::real::gpu_unit], so that kernels can work
+//! in units in which `f32` is precise enough. Fields of type `f64` and `Vector3<f64>` are `f32` in kernels.
 //!
 //! # Choosing entities
 //!

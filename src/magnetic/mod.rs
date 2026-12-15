@@ -56,7 +56,8 @@ impl Plugin for MagneticsPlugin {
                     analytic::calculate_field_contributions::<quadrupole::QuadrupoleField3D, NO_STEP>,
                     analytic::calculate_field_contributions::<quadrupole::QuadrupoleField2D, NO_STEP>,
                     analytic::calculate_field_contributions::<uniform::UniformMagneticField, NO_STEP>,
-                    grid::sample_magnetic_grids,
+                    // Lets the GPU backend skip a sync when there are no grids.
+                    grid::sample_magnetic_grids.run_if(any_with_component::<grid::PrecalculatedMagneticFieldGrid>),
                 )
                     .chain()
                     .in_set(MagneticSystemsSet::SampleFields),

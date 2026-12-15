@@ -210,13 +210,13 @@ impl ScheduleBuildPass for CheckForceSystemsPass {
 mod tests {
     use super::*;
     use crate::atom::{Atom, Mass, Position, Velocity};
-    use crate::constant::AMU;
-    use crate::integrator::{IntegrationPlugin, OldForce, Timestep};
     use crate::atom_sources::{AtomSourcePlugin, VelocityCap};
     use crate::collisions::{
         ApplyCollisionsOption, CollisionParameters, CollisionPlugin, CollisionsTracker,
     };
+    use crate::constant::AMU;
     use crate::dipole::DipolePlugin;
+    use crate::integrator::{IntegrationPlugin, OldForce, Timestep};
     use crate::laser::gaussian::GaussianBeam;
     use crate::laser::LaserPlugin;
     use crate::laser_cooling::LaserCoolingPlugin;
@@ -232,7 +232,8 @@ mod tests {
 
     const N: usize = 6;
 
-    #[derive(Component)]
+    #[crate::gpu_component]
+    #[derive(Component, Clone, Copy)]
     struct UserField<const ID: usize>;
     impl<const ID: usize> AnalyticField for UserField<ID> {
         fn get_field(&self, _origin: Vector3<f64>, _field_point: Vector3<f64>) -> Vector3<f64> {

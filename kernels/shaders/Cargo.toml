@@ -1,0 +1,19 @@
+[package]
+name = "atomecs-shaders"
+description = "Compiles the per-atom physics of AtomECS into GPU kernels, with rust-gpu."
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["dylib"]
+
+[dependencies]
+atomecs = { package = "atomecs-kernels", path = ".." }
+spirv-std = "0.11.0"
+
+[lints.rust]
+unexpected_cfgs = { level = "allow" }
+
+# Built on its own, with the toolchain that rust-gpu needs.
+[workspace]

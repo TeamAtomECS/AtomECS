@@ -1,14 +1,18 @@
 //! Gaussian beam intensity distribution
 
-use crate::laser::frame::Frame;
-use nalgebra::Vector3;
-use bevy::prelude::*;
-
 use crate::atom::Position;
-use crate::constant::PI;
+use crate::constant::working::PI;
+use crate::laser::frame::Frame;
 use crate::maths;
-use crate::ramp::Lerp;
-use serde::{Deserialize, Serialize};
+use crate::per_atom::gpu_component;
+#[allow(unused_imports)]
+use crate::real::{self, *, Real, Vector3};
+
+cpu! {
+    use crate::ramp::Lerp;
+    use bevy::prelude::*;
+    use serde::{Deserialize, Serialize};
+}
 
 /// A component representing an intensity distribution with a gaussian profile.
 ///
@@ -17,14 +21,16 @@ use serde::{Deserialize, Serialize};
 ///
 /// Also, attenuation effects are not yet implemented but they might come in a version
 /// that accounts for atom-atom intereactions in the future.
+#[gpu_component]
 #[derive(Deserialize, Serialize, Clone, Copy, Lerp, Component)]
 #[component(storage = "SparseSet")]
 pub struct GaussianBeam {
     /// A point that the laser beam intersects
-    pub intersection: Vector3<f64>,
+    #[gpu(unit = METRE)]
+    pub intersection: Vector3,
 
     /// Direction the beam propagates with respect to cartesian `x,y,z` axes.
-    pub direction: Vector3<f64>,
+    pub direction: Vector3,
 
     /// Radius of the beam at which the intensity is 1/e of the peak value, SI units of m.
     ///
@@ -32,111 +38,116 @@ pub struct GaussianBeam {
     /// very often as well, it is useful to note the following relation:
     ///
     /// e_radius = e^2_radius / sqrt(2)
-    pub e_radius: f64,
+    #[gpu(unit = METRE)]
+    pub e_radius: Real,
 
     /// Power of the laser in W
-    pub power: f64,
+    #[gpu(unit = WATT)]
+    pub power: Real,
 
     /// The distance along the propagation direction of a beam from the
     ///  waist to the place where the area of the cross section is doubled in units of metres
-    pub rayleigh_range: f64,
+    #[gpu(unit = METRE)]
+    pub rayleigh_range: Real,
 
     /// ellipticity
-    pub ellipticity: f64,
+    pub ellipticity: Real,
 }
-impl GaussianBeam {
-    /// Create a GaussianBeam component by specifying the peak intensity, rather than power.
-    ///
-    /// # Arguments:
-    ///
-    /// `intersection`: as per component.
-    ///
-    /// `direction`: as per component.
-    ///
-    /// `peak_intensity`: peak intensity in units of W/m^2.
-    ///
-    /// `e_radius`: radius of beam in units of m.
-    pub fn from_peak_intensity(
-        intersection: Vector3<f64>,
-        direction: Vector3<f64>,
-        peak_intensity: f64,
-        e_radius: f64,
-    ) -> Self {
-        let std = e_radius / 2.0_f64.powf(0.5);
-        let power = 2.0 * std::f64::consts::PI * std.powi(2) * peak_intensity;
-        GaussianBeam {
-            intersection,
-            direction,
-            power,
-            e_radius,
-            rayleigh_range: f64::INFINITY,
-            ellipticity: 0.0,
+cpu! {
+    impl GaussianBeam {
+        /// Create a GaussianBeam component by specifying the peak intensity, rather than power.
+        ///
+        /// # Arguments:
+        ///
+        /// `intersection`: as per component.
+        ///
+        /// `direction`: as per component.
+        ///
+        /// `peak_intensity`: peak intensity in units of W/m^2.
+        ///
+        /// `e_radius`: radius of beam in units of m.
+        pub fn from_peak_intensity(
+            intersection: Vector3,
+            direction: Vector3,
+            peak_intensity: f64,
+            e_radius: f64,
+        ) -> Self {
+            let std = e_radius / 2.0_f64.powf(0.5);
+            let power = 2.0 * std::f64::consts::PI * std.powi(2) * peak_intensity;
+            GaussianBeam {
+                intersection,
+                direction,
+                power,
+                e_radius,
+                rayleigh_range: f64::INFINITY,
+                ellipticity: 0.0,
+            }
         }
     }
-}
 
-impl GaussianBeam {
-    /// Create a GaussianBeam component by specifying the peak intensity, rather than power.
-    ///
-    /// # Arguments:
-    ///
-    /// `intersection`: as per component.
-    ///
-    /// `direction`: as per component.
-    ///
-    /// `peak_intensity`: peak intensity in units of W/m^2.
-    ///
-    /// `e_radius`: radius of beam in units of m.
-    ///
-    /// `wavelength`: wavelength of the electromagnetic light
-    pub fn from_peak_intensity_with_rayleigh_range(
-        intersection: Vector3<f64>,
-        direction: Vector3<f64>,
-        peak_intensity: f64,
-        e_radius: f64,
-        wavelength: f64,
-    ) -> Self {
-        let std = e_radius / 2.0_f64.powf(0.5);
-        let power = 2.0 * std::f64::consts::PI * std.powi(2) * peak_intensity;
-        GaussianBeam {
-            intersection,
-            direction,
-            power,
-            e_radius,
-            rayleigh_range: calculate_rayleigh_range(&wavelength, &e_radius),
-            ellipticity: 0.0,
+    impl GaussianBeam {
+        /// Create a GaussianBeam component by specifying the peak intensity, rather than power.
+        ///
+        /// # Arguments:
+        ///
+        /// `intersection`: as per component.
+        ///
+        /// `direction`: as per component.
+        ///
+        /// `peak_intensity`: peak intensity in units of W/m^2.
+        ///
+        /// `e_radius`: radius of beam in units of m.
+        ///
+        /// `wavelength`: wavelength of the electromagnetic light
+        pub fn from_peak_intensity_with_rayleigh_range(
+            intersection: Vector3,
+            direction: Vector3,
+            peak_intensity: f64,
+            e_radius: f64,
+            wavelength: f64,
+        ) -> Self {
+            let std = e_radius / 2.0_f64.powf(0.5);
+            let power = 2.0 * std::f64::consts::PI * std.powi(2) * peak_intensity;
+            GaussianBeam {
+                intersection,
+                direction,
+                power,
+                e_radius,
+                rayleigh_range: calculate_rayleigh_range(&wavelength, &e_radius),
+                ellipticity: 0.0,
+            }
         }
-    }
-    /// Create a GaussianBeam component by specifying the peak intensity, rather than power.
-    ///
-    /// # Arguments:
-    ///
-    /// `intersection`: as per component.
-    ///
-    /// `direction`: as per component.
-    ///
-    /// `power`: power of the beam in W
-    ///
-    /// `e_radius`: radius of beam in units of m.
-    ///
-    /// `wavelength`: wavelength of the electromagnetic light
-    ///
-    /// `ellipticity`: sqrt(1-(b/a)^2) measures the ellipticity of the intensity profile. Is zero for symmetric beams.
-    pub fn from_power_with_ellipticity_and_rayleigh_range(
-        intersection: Vector3<f64>,
-        direction: Vector3<f64>,
-        power: f64,
-        e_radius: f64,
-        wavelength: f64,
-        ellipiticity: f64,
-    ) -> Self {
-        GaussianBeam {
-            intersection,
-            direction: direction.normalize(),
-            power,
-            e_radius,
-            rayleigh_range: calculate_rayleigh_range(&wavelength, &e_radius),
-            ellipticity: ellipiticity,
+        /// Create a GaussianBeam component by specifying the peak intensity, rather than power.
+        ///
+        /// # Arguments:
+        ///
+        /// `intersection`: as per component.
+        ///
+        /// `direction`: as per component.
+        ///
+        /// `power`: power of the beam in W
+        ///
+        /// `e_radius`: radius of beam in units of m.
+        ///
+        /// `wavelength`: wavelength of the electromagnetic light
+        ///
+        /// `ellipticity`: sqrt(1-(b/a)^2) measures the ellipticity of the intensity profile. Is zero for symmetric beams.
+        pub fn from_power_with_ellipticity_and_rayleigh_range(
+            intersection: Vector3,
+            direction: Vector3,
+            power: f64,
+            e_radius: f64,
+            wavelength: f64,
+            ellipiticity: f64,
+        ) -> Self {
+            GaussianBeam {
+                intersection,
+                direction: direction.normalize(),
+                power,
+                e_radius,
+                rayleigh_range: calculate_rayleigh_range(&wavelength, &e_radius),
+                ellipticity: ellipiticity,
+            }
         }
     }
 }
@@ -146,28 +157,31 @@ impl GaussianBeam {
 /// The mask is assumed to be coaxial to the [GaussianBeam].
 /// 
 /// Not currently supported for gradients.
+#[gpu_component]
 #[derive(Clone, Copy, Component)]
 #[component(storage = "SparseSet")]
 pub struct CircularMask {
     /// Radius of the masked region in units of m.
-    pub radius: f64,
+    #[gpu(unit = METRE)]
+    pub radius: Real,
 }
 
 /// Returns the intensity of a gaussian laser beam at the specified position.
 pub fn get_gaussian_beam_intensity(
     beam: &GaussianBeam,
     pos: &Position,
-    mask: Option<&CircularMask>,
-    frame: Option<&Frame>,
-) -> f64 {
+    mask: Option<CircularMask>,
+    frame: Option<Frame>,
+) -> Real {
+    let relative = pos.pos - beam.intersection;
     let (z, distance_squared) = match frame {
         // checking if frame is given (for calculating ellipticity)
         Some(frame) => {
             let (x, y, z) = maths::get_relative_coordinates_line_point(
-                &pos.pos,
-                &beam.intersection,
+                &relative,
+                &Vector3::zeros(),
                 &beam.direction,
-                frame,
+                &frame,
             );
             let semi_major_axis = 1.0 / (1.0 - beam.ellipticity * beam.ellipticity).sqrt();
 
@@ -179,7 +193,6 @@ pub fn get_gaussian_beam_intensity(
         }
         // ellipticity will be ignored (i.e. treated as zero) if no `Frame` is supplied.
         None => {
-            let relative = pos.pos - beam.intersection;
             let z = relative.dot(&beam.direction) / beam.direction.norm();
             (z, relative.norm_squared() - z * z)
         }
@@ -200,7 +213,7 @@ pub fn get_gaussian_beam_intensity(
     power / PI / area * (-distance_squared / area).exp()
 }
 /// Computes the rayleigh range for a given beam and wavelength
-pub fn calculate_rayleigh_range(wavelength: &f64, e_radius: &f64) -> f64 {
+pub fn calculate_rayleigh_range(wavelength: &Real, e_radius: &Real) -> Real {
     2.0 * PI * e_radius.powf(2.0) / wavelength
 }
 
@@ -210,7 +223,7 @@ pub fn get_gaussian_beam_intensity_gradient(
     beam: &GaussianBeam,
     pos: &Position,
     reference_frame: &Frame,
-) -> Vector3<f64> {
+) -> Vector3 {
     let rela_coord = pos.pos - beam.intersection;
 
     // ellipticity treatment
@@ -316,7 +329,7 @@ pub mod tests {
         let frame = Frame::from_direction(beam.direction, Vector3::new(0.0, 1.0, 0.0));
         assert_approx_eq!(
             beam.power / (PI.powf(0.5) * beam.e_radius).powf(2.0),
-            get_gaussian_beam_intensity(&beam, &pos3, None, Some(&frame)),
+            get_gaussian_beam_intensity(&beam, &pos3, None, Some(frame)),
             1e-6_f64
         );
         // Position along the focused axis
@@ -336,7 +349,7 @@ pub mod tests {
         // checking if value on x-axis stays the same (as without ellipticity and frame)
         assert_approx_eq!(
             beam.power / (PI.powf(0.5) * beam.e_radius).powf(2.0),
-            get_gaussian_beam_intensity(&beam, &pos3, None, Some(&frame)),
+            get_gaussian_beam_intensity(&beam, &pos3, None, Some(frame)),
             1e-6_f64
         );
 
@@ -349,7 +362,7 @@ pub mod tests {
 
         assert_approx_eq!(
             intensity,
-            get_gaussian_beam_intensity(&beam, &pos4, None, Some(&frame)),
+            get_gaussian_beam_intensity(&beam, &pos4, None, Some(frame)),
             1e-6_f64
         );
         // now the ration is  a/b = 4
@@ -373,7 +386,7 @@ pub mod tests {
                     pos: Vector3::x() + Vector3::z(),
                 },
                 None,
-                Some(&frame)
+                Some(frame)
             ),
             1e-6_f64
         );

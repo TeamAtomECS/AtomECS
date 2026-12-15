@@ -5,17 +5,23 @@
 //! must depend on the magnetics_gradient system.
 #![allow(non_snake_case)]
 
-use crate::per_atom::per_atom;
 use super::MagneticFieldSampler;
 use crate::atom::Force;
-use crate::constant;
-use bevy::prelude::*;
+use crate::constant::working as constant;
+use crate::per_atom::{gpu_component, per_atom};
+#[allow(unused_imports)]
+use crate::real::{self, *, Real, Vector3};
+
+cpu! {
+    use bevy::prelude::*;
+}
 
 /// Component that represents the magnetic dipole moment of an atom.
-#[derive(Clone, Component)]
+#[gpu_component]
+#[derive(Clone, Copy, Component)]
 pub struct MagneticDipole {
     /// Product of Zeeman state mF & lande g-factor
-    pub mFgF: f64,
+    pub mFgF: Real,
 }
 
 #[per_atom]

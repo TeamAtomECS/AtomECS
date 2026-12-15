@@ -1,28 +1,39 @@
 //! Calculations of the Doppler shift.
-use crate::per_atom::{per_atom, Linked, PerOther};
 use super::CoolingLight;
 use crate::atom::Velocity;
 use crate::laser::gaussian::GaussianBeam;
-use crate::laser::index::LaserIndex;
-use serde::Serialize;
+use crate::per_atom::{gpu_component, per_atom};
+#[allow(unused_imports)]
+use crate::real::{self, *, Real, Vector3};
+
+cpu! {
+    use crate::laser::index::LaserIndex;
+    use crate::per_atom::{Linked, PerOther};
+    use serde::Serialize;
+}
 
 /// Represents the Dopplershift of the atom with respect to each beam due to the atom velocity
+#[gpu_component]
 #[derive(Clone, Copy, Serialize)]
 pub struct DopplerShiftSampler {
     /// detuning value in rad/s
-    pub doppler_shift: f64,
-}
-impl Default for DopplerShiftSampler {
-    fn default() -> Self {
-        DopplerShiftSampler {
-            /// Doppler shift with respect to laser beam, in SI units of rad/s.
-            doppler_shift: f64::NAN,
-        }
-    }
+    #[gpu(unit = 1.0 / SECOND)]
+    pub doppler_shift: Real,
 }
 
-impl PerOther for DopplerShiftSampler {
-    type Index = LaserIndex;
+cpu! {
+    impl Default for DopplerShiftSampler {
+        fn default() -> Self {
+            DopplerShiftSampler {
+                // Doppler shift with respect to laser beam, in SI units of rad/s.
+                doppler_shift: f64::NAN,
+            }
+        }
+    }
+
+    impl PerOther for DopplerShiftSampler {
+        type Index = LaserIndex;
+    }
 }
 
 /// This system calculates the Doppler shift for each atom in each cooling beam.
@@ -40,11 +51,13 @@ pub fn calculate_doppler_shift(
         .dot(&(gaussian.direction.normalize() * cooling.wavenumber()));
 }
 
-/// Component that holds a list of [DopplerShiftSampler]s
-///
-/// Each list entry corresponds to the detuning with respect to a [CoolingLight] entity
-/// and indexed via their [LaserIndex].
-pub type DopplerShiftSamplers<const N: usize> = Linked<DopplerShiftSampler, N>;
+cpu! {
+    /// Component that holds a list of [DopplerShiftSampler]s
+    ///
+    /// Each list entry corresponds to the detuning with respect to a [CoolingLight] entity
+    /// and indexed via their [LaserIndex].
+    pub type DopplerShiftSamplers<const N: usize> = Linked<DopplerShiftSampler, N>;
+}
 
 #[cfg(test)]
 pub mod tests {

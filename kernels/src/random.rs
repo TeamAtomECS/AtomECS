@@ -1,18 +1,22 @@
 //! Random numbers for `#[per_atom]` functions. See the module of the same name in `atomecs` for how to use it.
 
-use crate::atom::AtomNumber;
-use crate::integrator::Step;
-use bevy::{ecs::system::SystemParam, prelude::*};
-use nalgebra::Vector3;
-use std::f64::consts::TAU;
+use crate::constant::working::PI;
+#[allow(unused_imports)]
+use crate::real::{self, Real, Vector3, *};
 
-/// Simulations with the same seed have the same random numbers. See [crate::random].
-#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RandomSeed(pub u32);
-impl Default for RandomSeed {
-    /// A different seed each time.
-    fn default() -> Self {
-        RandomSeed(rand::random())
+cpu! {
+    use crate::atom::AtomNumber;
+    use crate::integrator::Step;
+    use bevy::{ecs::system::SystemParam, prelude::*};
+
+    /// Simulations with the same seed have the same random numbers. See [crate::random].
+    #[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct RandomSeed(pub u32);
+    impl Default for RandomSeed {
+        /// A different seed each time.
+        fn default() -> Self {
+            RandomSeed(rand::random())
+        }
     }
 }
 
@@ -22,6 +26,18 @@ pub struct Random {
     counter: [u32; 4],
     buffer: [u32; 4],
     used: usize,
+}
+
+/// What a GPU kernel is given to make a [Random]. The counter is `[atom, step, 0, lane]`.
+#[doc(hidden)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RandomKey {
+    pub seed: u32,
+    pub stream: u32,
+    pub atom: u32,
+    pub step: u32,
+    pub lane: u32,
 }
 
 impl Random {
@@ -48,30 +64,30 @@ impl Random {
 
     /// A number between 0 and 1, and never either of them. Has a resolution of 2^-23, so that it is also exact in `f32`.
     #[inline]
-    pub fn uniform(&mut self) -> f64 {
-        ((self.bits() >> 9) as f64 + 0.5) / 8_388_608.0
+    pub fn uniform(&mut self) -> Real {
+        ((self.bits() >> 9) as Real + 0.5) / 8_388_608.0
     }
 
     /// A number from the normal distribution with mean 0 and standard deviation 1.
     #[inline]
-    pub fn normal(&mut self) -> f64 {
+    pub fn normal(&mut self) -> Real {
         // Box-Muller
         let radius = (-2.0 * self.uniform().ln()).sqrt();
-        radius * (TAU * self.uniform()).cos()
+        radius * (2.0 * PI * self.uniform()).cos()
     }
 
     /// A unit vector in a random direction.
     #[inline]
-    pub fn direction(&mut self) -> Vector3<f64> {
+    pub fn direction(&mut self) -> Vector3 {
         let z = 2.0 * self.uniform() - 1.0;
         let radius = (1.0 - z * z).sqrt();
-        let angle = TAU * self.uniform();
+        let angle = 2.0 * PI * self.uniform();
         Vector3::new(radius * angle.cos(), radius * angle.sin(), z)
     }
 
     /// A number from the Poisson distribution. Means above 12 use a rounded normal distribution of the same mean and variance.
     #[inline]
-    pub fn poisson(&mut self, mean: f64) -> f64 {
+    pub fn poisson(&mut self, mean: Real) -> Real {
         if mean > 12.0 {
             return (mean + mean.sqrt() * self.normal()).round().max(0.0);
         }
@@ -90,17 +106,44 @@ impl Random {
     }
 }
 
+#[cfg(target_arch = "spirv")]
+impl Stored for Random {
+    type As = RandomKey;
+    #[inline]
+    fn unpack(k: &RandomKey) -> Self {
+        Random::new(k.seed, k.stream, k.atom, k.step, k.lane)
+    }
+}
+
+/// The high and low halves of the product.
+#[cfg(not(target_arch = "spirv"))]
+#[inline]
+fn multiply(a: u32, b: u32) -> (u32, u32) {
+    let product = a as u64 * b as u64;
+    ((product >> 32) as u32, product as u32)
+}
+
+/// The high and low halves of the product, from 16-bit pieces, as not every GPU has 64-bit integers.
+#[cfg(target_arch = "spirv")]
+#[inline]
+fn multiply(a: u32, b: u32) -> (u32, u32) {
+    let (al, ah, bl, bh) = (a & 0xffff, a >> 16, b & 0xffff, b >> 16);
+    let (ll, lh, hl) = (al * bl, al * bh, ah * bl);
+    let middle = (ll >> 16) + (lh & 0xffff) + (hl & 0xffff);
+    (
+        ah * bh + (lh >> 16) + (hl >> 16) + (middle >> 16),
+        a.wrapping_mul(b),
+    )
+}
+
 /// The random number generator Philox4x32-10, which turns a counter into random bits.
 ///
 /// See J. K. Salmon et al., "Parallel random numbers: as easy as 1, 2, 3" (2011),
 /// [doi:10.1145/2063384.2063405](https://doi.org/10.1145/2063384.2063405).
 #[inline]
 fn philox(mut counter: [u32; 4], mut key: [u32; 2]) -> [u32; 4] {
-    let multiply = |a: u32, b: u32| {
-        let product = a as u64 * b as u64;
-        ((product >> 32) as u32, product as u32)
-    };
-    for _ in 0..10 {
+    let mut round = 0;
+    while round < 10 {
         let (high_0, low_0) = multiply(0xD251_1F53, counter[0]);
         let (high_1, low_1) = multiply(0xCD9E_8D57, counter[2]);
         counter = [
@@ -111,35 +154,44 @@ fn philox(mut counter: [u32; 4], mut key: [u32; 2]) -> [u32; 4] {
         ];
         key[0] = key[0].wrapping_add(0x9E37_79B9);
         key[1] = key[1].wrapping_add(0xBB67_AE85);
+        round += 1;
     }
     counter
 }
 
-/// Creates the random numbers of a system.
-#[doc(hidden)]
-#[derive(SystemParam)]
-pub struct RandomSource<'w> {
-    seed: Res<'w, RandomSeed>,
-    step: Res<'w, Step>,
-}
-impl RandomSource<'_> {
-    /// `lane` is different for each laser.
-    #[inline]
-    pub fn get(&self, stream: u32, atom: &AtomNumber, lane: u32) -> Random {
-        Random::new(self.seed.0, stream, atom.0, self.step.n as u32, lane)
+cpu! {
+    /// Creates the random numbers of a system.
+    #[doc(hidden)]
+    #[derive(SystemParam)]
+    pub struct RandomSource<'w> {
+        seed: Res<'w, RandomSeed>,
+        step: Res<'w, Step>,
     }
-}
-
-/// Identifies a function and its generic arguments, so that each gets its own random numbers. This is the FNV-1a hash.
-#[doc(hidden)]
-pub fn stream(name: &str, types: &[&str]) -> u32 {
-    let mut hash = 0x811c_9dc5u32;
-    for text in [name].iter().chain(types) {
-        for byte in text.bytes().chain([0]) {
-            hash = (hash ^ byte as u32).wrapping_mul(0x0100_0193);
+    impl RandomSource<'_> {
+        pub fn seed(&self) -> u32 {
+            self.seed.0
+        }
+        pub fn step(&self) -> u32 {
+            self.step.n as u32
+        }
+        /// `lane` is different for each laser.
+        #[inline]
+        pub fn get(&self, stream: u32, atom: &AtomNumber, lane: u32) -> Random {
+            Random::new(self.seed.0, stream, atom.0, self.step.n as u32, lane)
         }
     }
-    hash
+
+    /// Identifies a function and its generic arguments, so that each gets its own random numbers. This is the FNV-1a hash.
+    #[doc(hidden)]
+    pub fn stream(name: &str, types: &[&str]) -> u32 {
+        let mut hash = 0x811c_9dc5u32;
+        for text in [name].iter().chain(types) {
+            for byte in text.bytes().chain([0]) {
+                hash = (hash ^ byte as u32).wrapping_mul(0x0100_0193);
+            }
+        }
+        hash
+    }
 }
 
 #[cfg(test)]

@@ -3,8 +3,12 @@
 use super::MagneticFieldSampler;
 use crate::atom::Position;
 use crate::per_atom::per_atom;
-use bevy::prelude::*;
-use nalgebra::{Matrix3, Vector3};
+#[allow(unused_imports)]
+use crate::real::{self, *, Real, Vector3};
+
+cpu! {
+    use bevy::prelude::*;
+}
 
 /// A magnetic field given by a formula.
 pub trait AnalyticField {
@@ -15,7 +19,7 @@ pub trait AnalyticField {
     /// `origin`: position of the centre of the field, m
     ///
     /// `field_point`: position at which to calculate the field, m
-    fn get_field(&self, origin: Vector3<f64>, field_point: Vector3<f64>) -> Vector3<f64>;
+    fn get_field(&self, origin: Vector3, field_point: Vector3) -> Vector3;
 
     /// Calculates the exact Jacobian of the field, if it has a simple form. Element `(i, j)` is `dB_i / dx_j`, in T/m.
     ///
@@ -24,9 +28,9 @@ pub trait AnalyticField {
     /// Arguments are those of [AnalyticField::get_field].
     fn get_jacobian(
         &self,
-        _origin: Vector3<f64>,
-        _field_point: Vector3<f64>,
-    ) -> Option<Matrix3<f64>> {
+        _origin: Vector3,
+        _field_point: Vector3,
+    ) -> Option<Matrix3> {
         None
     }
 }
@@ -36,16 +40,16 @@ pub trait AnalyticField {
 /// The result is only correct if the field's gradient is nearly constant over `step`.
 pub fn numerical_jacobian(
     field: &impl AnalyticField,
-    origin: Vector3<f64>,
-    field_point: Vector3<f64>,
-    step: f64,
-) -> Matrix3<f64> {
-    let mut jacobian = Matrix3::<f64>::zeros();
+    origin: Vector3,
+    field_point: Vector3,
+    step: Real,
+) -> Matrix3 {
+    let mut jacobian = Matrix3::zeros();
     for i in 0..3 {
-        let mut pos_plus_dr = field_point;
-        let mut pos_minus_dr = field_point;
-        pos_plus_dr[i] += step;
-        pos_minus_dr[i] -= step;
+        // Not `field_point[i] += step`, which GPU kernels cannot do for a variable `i`.
+        let dr = Matrix3::identity().column(i) * step;
+        let pos_plus_dr = field_point + dr;
+        let pos_minus_dr = field_point - dr;
 
         let b_plus_dr = field.get_field(origin, pos_plus_dr);
         let b_minus_dr = field.get_field(origin, pos_minus_dr);
@@ -58,6 +62,9 @@ pub fn numerical_jacobian(
 ///
 /// `GRADIENT_STEP_NM` is the distance used to find the gradient numerically, in nanometres, for fields which do not
 /// implement [AnalyticField::get_jacobian].
+/// In a `const`, so that no `f64` reaches GPU kernels.
+const NANOMETRE: Real = (1.0e-9 * unit::METRE) as Real;
+
 #[per_atom]
 pub fn calculate_field_contributions<
     T: AnalyticField + Component,
@@ -68,11 +75,12 @@ pub fn calculate_field_contributions<
     position: &Position,
     sampler: &mut MagneticFieldSampler,
 ) {
-    sampler.field += field.get_field(origin.pos, position.pos);
-    sampler.jacobian += field
-        .get_jacobian(origin.pos, position.pos)
-        .unwrap_or_else(|| {
-            let step = GRADIENT_STEP_NM as f64 * 1.0e-9;
-            numerical_jacobian(field, origin.pos, position.pos, step)
-        });
+    // Positions are fixed point on the GPU.
+    #[allow(clippy::useless_conversion)]
+    let (origin, position) = (Vector3::from(origin.pos), Vector3::from(position.pos));
+    sampler.field += field.get_field(origin, position);
+    sampler.jacobian += field.get_jacobian(origin, position).unwrap_or_else(|| {
+        let step = GRADIENT_STEP_NM as Real * NANOMETRE;
+        numerical_jacobian(field, origin, position, step)
+    });
 }

@@ -125,7 +125,9 @@ where
         app.add_systems(
             Update,
             attach_components_to_newly_created_atoms::<N, T>
-                .in_set(crate::initiate::InitiateSet::AttachToNewlyCreated),
+                .in_set(crate::initiate::InitiateSet::AttachToNewlyCreated)
+                // Lets the GPU backend skip a sync when there is nothing to do.
+                .run_if(any_with_component::<crate::initiate::NewlyCreated>),
         );
         // Configure cooling lasers in `Initialise`, so they carry `RequiresIntensityCalculation` and
         // `LaserIndex` before the systems that sample laser intensity read them.
@@ -133,7 +135,8 @@ where
             Update,
             attach_components_to_cooling_lasers.in_set(SimulationSet::Initialise),
         );
-        app.add_systems(Update,
+        app.add_systems(
+            Update,
             (
                 (
                     reset_linked::<DopplerShiftSampler, N>
@@ -157,6 +160,7 @@ where
                         reset_linked::<ActualPhotonsScattered<T>, N>,
                     )
                         .run_if(others_changed::<LaserIndex, CoolingLight>),
+                    sampler::calculate_laser_detunings::<T>,
                     sampler::calculate_laser_detuning::<N, T>,
                     rate::calculate_rate_coefficients::<N, T>
                         .in_set(LaserCoolingSystemsSet::TwoLevelPopulationRequirements),
@@ -185,6 +189,7 @@ where
                     .after(crate::magnetic::force::apply_magnetic_forces)
                     .after(crate::dipole::force::apply_dipole_force_system::<N>),
                 repump::make_atoms_dark::<T>
+                    .run_if(resource_exists::<repump::RepumpLoss>)
                     .after(SimulationSet::Scatter)
                     // `Dark` must be inserted before atoms are despawned. Nothing else in this step
                     // needs it, so avoid a sync point.
@@ -193,7 +198,10 @@ where
                 .in_set(LaserCoolingSystemsSet::Set),
         );
 
-        app.world_mut().init_resource::<ScatteringFluctuationsOption>();
+        app.world_mut()
+            .init_resource::<ScatteringFluctuationsOption>();
+        // Each cooling laser has a detuning from each transition.
+        app.register_required_components::<CoolingLight, sampler::LaserDetuning<T>>();
     }
 }
 

@@ -1,32 +1,42 @@
 //! Magnetic quadrupole fields
 
 use super::analytic::AnalyticField;
-use bevy::prelude::*;
-use nalgebra::{Matrix3, Unit, Vector3};
+use crate::per_atom::gpu_component;
+#[allow(unused_imports)]
+use crate::real::{self, *, Real, Vector3};
+
+cpu! {
+    use bevy::prelude::*;
+    use nalgebra::Unit;
+}
 
 /// A component representing a 3D quadrupole field.
+#[gpu_component]
 #[derive(Clone, Copy, Component)]
 #[component(storage = "SparseSet")]
 pub struct QuadrupoleField3D {
     /// Gradient of the quadrupole field, in units of Tesla/m
-    pub gradient: f64,
+    #[gpu(unit = TESLA / METRE)]
+    pub gradient: Real,
     /// A unit vector pointing along the symmetry axis of the 3D quadrupole field.
-    pub direction: Vector3<f64>,
+    pub direction: Vector3,
 }
-impl QuadrupoleField3D {
-    /// Creates a `QuadrupoleField3D` component with gradient specified in Gauss per cm.
-    #[inline]
-    pub fn gauss_per_cm(gradient: f64, direction: Vector3<f64>) -> Self {
-        Self {
-            gradient: gradient * 0.01,
-            direction: direction.normalize(),
+cpu! {
+    impl QuadrupoleField3D {
+        /// Creates a `QuadrupoleField3D` component with gradient specified in Gauss per cm.
+        #[inline]
+        pub fn gauss_per_cm(gradient: f64, direction: Vector3) -> Self {
+            Self {
+                gradient: gradient * 0.01,
+                direction: direction.normalize(),
+            }
         }
     }
 }
 impl AnalyticField for QuadrupoleField3D {
     /// Calculates the quadrupole magnetic field.
     /// The field is defined with components `Bx = grad*x`, `By = grad*y`, `Bz = -2 * grad * z`.
-    fn get_field(&self, origin: Vector3<f64>, field_point: Vector3<f64>) -> Vector3<f64> {
+    fn get_field(&self, origin: Vector3, field_point: Vector3) -> Vector3 {
         let delta = field_point - origin;
         let z_comp = delta.dot(&self.direction) * self.direction;
         let r_comp = delta - z_comp;
@@ -36,9 +46,9 @@ impl AnalyticField for QuadrupoleField3D {
     /// The gradient is the same everywhere.
     fn get_jacobian(
         &self,
-        _origin: Vector3<f64>,
-        _field_point: Vector3<f64>,
-    ) -> Option<Matrix3<f64>> {
+        _origin: Vector3,
+        _field_point: Vector3,
+    ) -> Option<Matrix3> {
         let axis = self.direction * self.direction.transpose();
         Some(self.gradient * (Matrix3::identity() - 3.0 * axis))
     }
@@ -50,36 +60,40 @@ impl AnalyticField for QuadrupoleField3D {
 /// The coordinate system is aligned such that:
 ///  * `e_x` is in the direction `direction_out`
 ///  * `e_y` is in the direction `direction_in`.
+#[gpu_component]
 #[derive(Clone, Copy, Component)]
 #[component(storage = "SparseSet")]
 pub struct QuadrupoleField2D {
     /// Gradient of the quadrupole field, `B'`, in units of Tesla/m
-    pub gradient: f64,
+    #[gpu(unit = TESLA / METRE)]
+    pub gradient: Real,
 
     /// A unit vector that defines the direction along which the field lines point away from the node. Perpendicular to `axis` and `direction_in`.
-    pub direction_out: Vector3<f64>,
+    pub direction_out: Vector3,
 
     /// A unit vector that defines the direction along which the field lines point in from the node. Perpendicular to both `direction_out` and `axis`.
-    pub direction_in: Vector3<f64>,
+    pub direction_in: Vector3,
 }
-impl QuadrupoleField2D {
-    /// Creates a `QuadrupoleField2D` component with gradient specified in Gauss/cm.
-    pub fn gauss_per_cm(
-        gradient: f64,
-        axis: Unit<Vector3<f64>>,
-        out_direction: Unit<Vector3<f64>>,
-    ) -> Self {
-        Self {
-            direction_out: (out_direction.into_inner()
-                - axis.into_inner() * axis.dot(&out_direction))
-            .normalize(),
-            direction_in: axis.cross(out_direction.as_ref()),
-            gradient: gradient * 0.01,
+cpu! {
+    impl QuadrupoleField2D {
+        /// Creates a `QuadrupoleField2D` component with gradient specified in Gauss/cm.
+        pub fn gauss_per_cm(
+            gradient: f64,
+            axis: Unit<Vector3>,
+            out_direction: Unit<Vector3>,
+        ) -> Self {
+            Self {
+                direction_out: (out_direction.into_inner()
+                    - axis.into_inner() * axis.dot(&out_direction))
+                .normalize(),
+                direction_in: axis.cross(out_direction.as_ref()),
+                gradient: gradient * 0.01,
+            }
         }
     }
 }
 impl AnalyticField for QuadrupoleField2D {
-    fn get_field(&self, origin: Vector3<f64>, field_point: Vector3<f64>) -> Vector3<f64> {
+    fn get_field(&self, origin: Vector3, field_point: Vector3) -> Vector3 {
         let delta = field_point - origin;
         let in_comp = self.direction_in.dot(&delta) * self.direction_in;
         let out_comp = self.direction_out.dot(&delta) * self.direction_out;
@@ -89,9 +103,9 @@ impl AnalyticField for QuadrupoleField2D {
     /// The gradient is the same everywhere.
     fn get_jacobian(
         &self,
-        _origin: Vector3<f64>,
-        _field_point: Vector3<f64>,
-    ) -> Option<Matrix3<f64>> {
+        _origin: Vector3,
+        _field_point: Vector3,
+    ) -> Option<Matrix3> {
         let out_axis = self.direction_out * self.direction_out.transpose();
         let in_axis = self.direction_in * self.direction_in.transpose();
         Some(self.gradient * (out_axis - in_axis))

@@ -1,0 +1,937 @@
+//! Runs `#[per_atom]` systems on a GPU. Needs the `gpu` feature.
+//!
+//! ```no_run
+//! # use bevy::prelude::*;
+//! let mut app = App::new();
+//! // ... plugins and entities, as for the CPU ...
+//! app.add_plugins(atomecs::gpu::GpuPlugin::default());
+//! app.update();
+//! ```
+//!
+//! Nothing else changes. Each [crate::per_atom] system records what it would have done, and the GPU does it later, with
+//! as many systems as possible joined into one kernel. Before any other system that looks at atoms, such as one that
+//! writes positions to a file, the GPU catches up and the values the system uses are copied back, so it sees exactly
+//! what it would have seen on the CPU. All work is finished by the end of [Update].
+//!
+//! To read atoms from outside a system, after `app.update()`, call [sync] first.
+//!
+//! # Kernels
+//!
+//! The kernels of AtomECS are built in, for the transitions that come with it. A function or transition of your own
+//! needs kernels of its own: see `kernels/shaders` for how to build them, and give them to [GpuPlugin::with_kernels].
+//!
+//! # Choosing a GPU
+//!
+//! The first discrete GPU is used, or else the first GPU of any kind. Set the environment variable `ATOMECS_GPU` to part
+//! of an adapter's name to choose another, such as `llvmpipe` for a software GPU.
+//!
+//! # Seeing what happens
+//!
+//! [Gpu::syncs] lists where the CPU waits for the GPU, and why, and [Gpu::log] the functions in each kernel. Set
+//! `ATOMECS_GPU_WGSL` to a directory to save each kernel's WGSL there.
+mod join;
+mod sync;
+
+use crate::record::{slot, Column, GpuQueue, Key, Op, Stage};
+use bevy::ecs::component::ComponentId;
+use bevy::prelude::*;
+use join::{data, Buf, Context, Data, Joined, Library, HAS_WORDS};
+use std::any::TypeId;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+use wgpu::util::DeviceExt;
+
+/// The kernels of AtomECS, compiled from `kernels/shaders`.
+pub const KERNELS: &[u8] = include_bytes!("atomecs.spv");
+
+/// Runs `#[per_atom]` systems on a GPU. See [crate::gpu].
+pub struct GpuPlugin {
+    kernels: Vec<Vec<u8>>,
+}
+impl Default for GpuPlugin {
+    fn default() -> Self {
+        GpuPlugin {
+            kernels: vec![KERNELS.to_vec()],
+        }
+    }
+}
+impl GpuPlugin {
+    /// Adds kernels of your own, as compiled SPIR-V.
+    pub fn with_kernels(mut self, spirv: Vec<u8>) -> Self {
+        self.kernels.push(spirv);
+        self
+    }
+}
+impl Plugin for GpuPlugin {
+    fn build(&self, app: &mut App) {
+        app.insert_resource(GpuQueue::default());
+        app.insert_resource(Gpu::new(&self.kernels));
+        app.edit_schedule(Update, |schedule| {
+            schedule.add_build_pass(sync::SyncPass::default());
+        });
+    }
+}
+
+/// Copies everything that the GPU has changed into Bevy. For use outside systems, such as after `app.update()`.
+pub fn sync(world: &mut World) {
+    sync::sync(world, &[], &[], true, false);
+}
+
+struct Kernel {
+    joined: Joined,
+    pipe: wgpu::ComputePipeline,
+}
+
+/// Which copy is newer
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Newer {
+    Neither,
+    Cpu,
+    Gpu,
+}
+
+struct Col {
+    info: Column,
+    size: usize,
+    buf: Option<wgpu::Buffer>,
+    newer: Newer,
+}
+
+/// What the GPU backend has done so far.
+#[derive(Default, Clone, Debug)]
+pub struct Counts {
+    /// Kernels run
+    pub dispatched: usize,
+    /// Kernels made
+    pub joined: usize,
+    /// Most buffers that one kernel used
+    pub most_buffers: usize,
+    /// Columns copied to Bevy
+    pub downloads: usize,
+    /// Columns copied from Bevy in full
+    pub full_uploads: usize,
+    /// Time the CPU spent waiting for the GPU
+    pub waited: std::time::Duration,
+    /// Time spent sending work to the GPU, including waits
+    pub flushing: std::time::Duration,
+}
+
+/// The GPU, and its copy of the atoms.
+#[derive(Resource)]
+pub struct Gpu {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    /// The name of the adapter
+    pub name: String,
+    library: Library,
+    scatter: wgpu::ComputePipeline,
+    kernels: HashMap<String, Arc<Kernel>>,
+    /// Values that are the same for all atoms, with what was last sent
+    small: HashMap<Buf, (wgpu::Buffer, Vec<u8>)>,
+    columns: BTreeMap<Data, Col>,
+    /// `HAS_WORDS` per slot
+    has: wgpu::Buffer,
+    /// `AtomNumber` per slot
+    number: wgpu::Buffer,
+    slots: Vec<Option<(Entity, u32)>>,
+    words: Vec<[u32; HAS_WORDS]>,
+    /// Components that some atoms may lack, and their bit
+    bits: HashMap<TypeId, u32>,
+    checked: HashSet<TypeId>,
+    /// Most lasers (or other entities) there have been
+    others: HashMap<TypeId, usize>,
+    /// Linked values written in this step, which later kernels of the step read
+    earlier: HashSet<Data>,
+    in_flight: VecDeque<wgpu::SubmissionIndex>,
+    /// Components that CPU systems look at
+    on_cpu: HashSet<ComponentId>,
+    on_cpu_linked: HashSet<Data>,
+    pub counts: Counts,
+    /// The functions in each kernel made, in order
+    pub log: Vec<String>,
+    /// Where syncs were put, and what they copy to the CPU
+    pub syncs: Vec<String>,
+}
+
+const USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
+    .union(wgpu::BufferUsages::COPY_DST)
+    .union(wgpu::BufferUsages::COPY_SRC);
+
+fn buffer(d: &wgpu::Device, size: usize) -> wgpu::Buffer {
+    d.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: size.max(16) as u64,
+        mapped_at_creation: false,
+        usage: USAGE,
+    })
+}
+
+fn le(v: &[u32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn compute(d: &wgpu::Device, wgsl: &str) -> wgpu::ComputePipeline {
+    let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: None,
+        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+    });
+    d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: None,
+        module: &module,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    })
+}
+
+/// Puts values into chosen slots.
+const SCATTER: &str = "
+@group(0) @binding(0) var<storage, read> slots: array<u32>;
+@group(0) @binding(1) var<storage, read> values: array<u32>;
+@group(0) @binding(2) var<storage, read_write> column: array<u32>;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let n = arrayLength(&slots);
+  if id.x >= n { return; }
+  let words = arrayLength(&values) / n;
+  let s = slots[id.x];
+  for (var k = 0u; k < words; k++) { column[s * words + k] = values[id.x * words + k]; }
+}";
+
+/// Most steps that the CPU may run ahead of the GPU
+const AHEAD: usize = 24;
+
+impl Gpu {
+    /// Opens the GPU. See [crate::gpu] for which one.
+    pub fn new(spirv: &[Vec<u8>]) -> Self {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
+        let adapter = match std::env::var("ATOMECS_GPU") {
+            Ok(want) => adapters
+                .into_iter()
+                .find(|a| a.get_info().name.contains(&want))
+                .unwrap_or_else(|| panic!("no GPU called `{want}`, as asked by ATOMECS_GPU")),
+            Err(_) => {
+                let discrete =
+                    |a: &wgpu::Adapter| a.get_info().device_type == wgpu::DeviceType::DiscreteGpu;
+                let gpu = |a: &wgpu::Adapter| a.get_info().device_type != wgpu::DeviceType::Cpu;
+                let pick = adapters
+                    .iter()
+                    .position(discrete)
+                    .or(adapters.iter().position(gpu));
+                adapters
+                    .into_iter()
+                    .nth(pick.expect(
+                        "no GPU found through Vulkan; set ATOMECS_GPU to use a software one",
+                    ))
+                    .unwrap()
+            }
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: None,
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .expect("could not open the GPU");
+        let (scatter, has, number) = (
+            compute(&device, SCATTER),
+            buffer(&device, 0),
+            buffer(&device, 0),
+        );
+        Gpu {
+            device,
+            queue,
+            name: adapter.get_info().name,
+            library: Library::new(spirv),
+            scatter,
+            kernels: Default::default(),
+            small: Default::default(),
+            columns: Default::default(),
+            has,
+            number,
+            slots: vec![],
+            words: vec![],
+            bits: Default::default(),
+            checked: Default::default(),
+            others: Default::default(),
+            earlier: Default::default(),
+            in_flight: Default::default(),
+            on_cpu: Default::default(),
+            on_cpu_linked: Default::default(),
+            counts: Default::default(),
+            log: vec![],
+            syncs: vec![],
+        }
+    }
+
+    fn write(&self, v: &[u8]) -> wgpu::Buffer {
+        self.device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: v,
+                usage: USAGE,
+            })
+    }
+
+    fn submit(&mut self, e: wgpu::CommandEncoder) {
+        let i = self.queue.submit([e.finish()]);
+        self.in_flight.push_back(i);
+    }
+
+    fn run(
+        &self,
+        e: &mut wgpu::CommandEncoder,
+        pipe: &wgpu::ComputePipeline,
+        bufs: &[&wgpu::Buffer],
+        groups: usize,
+    ) {
+        let entries: Vec<_> = bufs
+            .iter()
+            .enumerate()
+            .map(|(i, b)| wgpu::BindGroupEntry {
+                binding: i as u32,
+                resource: b.as_entire_binding(),
+            })
+            .collect();
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipe.get_bind_group_layout(0),
+            entries: &entries,
+        });
+        let mut c = e.begin_compute_pass(&Default::default());
+        c.set_pipeline(pipe);
+        c.set_bind_group(0, &bind, &[]);
+        c.dispatch_workgroups(groups as u32, 1, 1);
+    }
+
+    fn wait(&mut self) {
+        let t = std::time::Instant::now();
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        self.counts.waited += t.elapsed();
+        self.in_flight.clear();
+    }
+
+    /// Room for this many slots. Grows by doubling, so rarely.
+    fn reserve(&mut self, n: usize) {
+        if n <= self.slots.len() {
+            return;
+        }
+        let (old, n) = (self.slots.len(), n.next_power_of_two().max(1024));
+        self.slots.resize(n, None);
+        self.words.resize(n, [0; HAS_WORDS]);
+        let d = self.device.clone();
+        let mut e = d.create_command_encoder(&Default::default());
+        let mut grow = |b: &mut wgpu::Buffer, size: usize| {
+            let new = buffer(&d, size * n);
+            if old * size > 0 {
+                e.copy_buffer_to_buffer(b, 0, &new, 0, (old * size) as u64);
+            }
+            *b = new;
+        };
+        grow(&mut self.has, 4 * HAS_WORDS);
+        grow(&mut self.number, 4);
+        for c in self.columns.values_mut() {
+            if let Some(b) = &mut c.buf {
+                grow(b, c.size)
+            }
+        }
+        self.submit(e);
+    }
+
+    /// Whether atom `e` has component `t`.
+    fn has(w: &World, e: Entity, t: TypeId) -> bool {
+        w.components()
+            .get_id(t)
+            .is_some_and(|id| w.get_entity(e).is_ok_and(|e| e.contains_id(id)))
+    }
+
+    /// Dispatches everything recorded, in order. `mid_step`: more functions of this step will follow.
+    fn flush(&mut self, w: &mut World, mid_step: bool) {
+        let t = std::time::Instant::now();
+        self.flush_inner(w, mid_step);
+        self.counts.flushing += t.elapsed();
+    }
+
+    fn flush_inner(&mut self, w: &mut World, mid_step: bool) {
+        let ops = canonical(std::mem::take(
+            w.resource_mut::<GpuQueue>().ops.get_mut().unwrap(),
+        ));
+        for o in &ops {
+            if let Op::Stage(s) = o {
+                self.library.check(s);
+                self.learn(w, s);
+            }
+        }
+        let mut left = ops.iter().filter(|o| matches!(o, Op::Stage(_))).count();
+        // Changes to atoms since the last function
+        let mut changes = Changes::default();
+        let mut chunk: Vec<Stage> = vec![];
+        // One kernel sees one value of each resource and laser.
+        let mut seen: HashMap<(Data, usize), Vec<u8>> = HashMap::new();
+        macro_rules! dispatch {
+            () => {
+                if !chunk.is_empty() {
+                    left -= chunk.len();
+                    self.dispatch(w, &chunk, mid_step || left > 0);
+                    chunk.clear();
+                    seen.clear();
+                }
+            };
+        }
+        for op in ops {
+            match op {
+                Op::Stage(s) => {
+                    self.change(w, &mut changes);
+                    let mut values = vec![];
+                    for (i, a) in s.args.iter().enumerate() {
+                        match a.key {
+                            Key::Resource(_) | Key::Random => {
+                                values.push(((data(&s, i), 0), a.value.clone()))
+                            }
+                            Key::Other(_) => {
+                                let positions = &s.over.as_ref().unwrap().positions;
+                                for (p, v) in positions.iter().zip(a.value.chunks(a.size.max(1))) {
+                                    values.push(((data(&s, i), *p), v.to_vec()))
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if values
+                        .iter()
+                        .any(|(k, v)| seen.get(k).is_some_and(|o| o != v))
+                    {
+                        dispatch!();
+                    }
+                    seen.extend(values);
+                    chunk.push(s);
+                }
+                Op::Spawn(e, n) => {
+                    dispatch!();
+                    let s = slot(e);
+                    self.reserve(s + 1);
+                    self.slots[s] = Some((e, n));
+                    let mut words = [0; HAS_WORDS];
+                    words[0] = 1;
+                    for (t, b) in &self.bits {
+                        if Self::has(w, e, *t) {
+                            words[*b as usize / 32] |= 1 << (b % 32);
+                        }
+                    }
+                    self.words[s] = words;
+                    changes.new.insert(s, e);
+                    changes.touched.insert(s);
+                }
+                Op::Despawn(e, n) => {
+                    if self.slots.get(slot(e)).is_some_and(|x| *x == Some((e, n))) {
+                        dispatch!();
+                        let s = slot(e);
+                        self.slots[s] = None;
+                        self.words[s] = [0; HAS_WORDS];
+                        changes.new.remove(&s);
+                        changes.touched.insert(s);
+                    }
+                }
+                Op::Insert(e, t) | Op::Remove(e, t)
+                    if self
+                        .slots
+                        .get(slot(e))
+                        .is_some_and(|x| x.is_some_and(|x| x.0 == e)) =>
+                {
+                    dispatch!();
+                    let s = slot(e);
+                    let insert = matches!(op, Op::Insert(..));
+                    if let Some(b) = self.bits.get(&t) {
+                        let (word, bit) = (*b as usize / 32, b % 32);
+                        match insert {
+                            true => self.words[s][word] |= 1 << bit,
+                            false => self.words[s][word] &= !(1 << bit),
+                        }
+                        changes.touched.insert(s);
+                    }
+                    if insert {
+                        changes.inserted.entry(t).or_default().push(e);
+                    }
+                }
+                _ => {}
+            }
+        }
+        dispatch!();
+        self.change(w, &mut changes);
+        if !mid_step {
+            for d in std::mem::take(&mut self.earlier) {
+                if !self.on_cpu_linked.contains(&d) {
+                    self.columns.get_mut(&d).unwrap().newer = Newer::Neither;
+                }
+            }
+            // Let the CPU run at most a few steps ahead.
+            while self.in_flight.len() > AHEAD {
+                let i = self.in_flight.pop_front().unwrap();
+                if self.in_flight.len() == AHEAD {
+                    let t = std::time::Instant::now();
+                    self.device
+                        .poll(wgpu::PollType::Wait {
+                            submission_index: Some(i),
+                            timeout: None,
+                        })
+                        .unwrap();
+                    self.counts.waited += t.elapsed();
+                }
+            }
+        }
+    }
+
+    /// Meets the components of a function for the first time.
+    fn learn(&mut self, w: &mut World, s: &Stage) {
+        let mut types = vec![];
+        s.filter.components(&mut types);
+        for watch in &s.watch {
+            if self.checked.insert(watch.ty) {
+                (watch.add)(w);
+            }
+        }
+        for (i, a) in s.args.iter().enumerate() {
+            if let Key::Atom(x) = a.key {
+                types.push(x);
+                if let Some(c) = a.column {
+                    if self.checked.insert(x) {
+                        (c.watch.add)(w);
+                    }
+                }
+            }
+            let d = data(s, i);
+            if let (Some(info), false) = (a.column, self.columns.contains_key(&d)) {
+                let seen = w
+                    .components()
+                    .get_id(info.cpu)
+                    .is_some_and(|id| self.on_cpu.contains(&id));
+                if seen && matches!(a.key, Key::Linked(_)) {
+                    self.on_cpu_linked.insert(d);
+                }
+                self.columns.insert(
+                    d,
+                    Col {
+                        info,
+                        size: a.size,
+                        buf: None,
+                        newer: Newer::Neither,
+                    },
+                );
+            }
+        }
+        for t in types {
+            if t == TypeId::of::<crate::atom::Atom>() || self.bits.contains_key(&t) {
+                continue;
+            }
+            let bit = self.bits.len() as u32 + 1;
+            assert!(
+                (bit as usize) < 32 * HAS_WORDS,
+                "more than {} components of atoms in filters and arguments",
+                32 * HAS_WORDS - 1
+            );
+            self.bits.insert(t, bit);
+            for (s, x) in self.slots.iter().enumerate() {
+                if let Some((e, _)) = x {
+                    if Self::has(w, *e, t) {
+                        self.words[s][bit as usize / 32] |= 1 << (bit % 32);
+                    }
+                }
+            }
+            if !self.slots.is_empty() {
+                let words: Vec<u32> = self.words.iter().flatten().copied().collect();
+                self.queue.write_buffer(&self.has, 0, &le(&words));
+            }
+        }
+    }
+
+    /// Sends new atoms, new components, and which atoms exist.
+    fn change(&mut self, w: &mut World, c: &mut Changes) {
+        if c.touched.is_empty() && c.inserted.is_empty() && c.new.is_empty() {
+            return;
+        }
+        let d = self.device.clone();
+        let mut e = d.create_command_encoder(&Default::default());
+        let pipe = self.scatter.clone();
+        let list = |g: &Gpu, s: &mut dyn Iterator<Item = usize>| {
+            g.write(&le(&s.map(|s| s as u32).collect::<Vec<_>>()))
+        };
+        if !c.touched.is_empty() {
+            let l = list(self, &mut c.touched.iter().copied());
+            let words: Vec<u32> = c.touched.iter().flat_map(|s| self.words[*s]).collect();
+            let v = self.write(&le(&words));
+            self.run(
+                &mut e,
+                &pipe,
+                &[&l, &v, &self.has],
+                c.touched.len().div_ceil(64),
+            );
+        }
+        let atoms: Vec<Entity> = c.new.values().copied().collect();
+        if !atoms.is_empty() {
+            let l = list(self, &mut c.new.keys().copied());
+            let v = self.write(&le(&c
+                .new
+                .keys()
+                .map(|s| self.slots[*s].unwrap().1)
+                .collect::<Vec<_>>()));
+            self.run(
+                &mut e,
+                &pipe,
+                &[&l, &v, &self.number],
+                atoms.len().div_ceil(64),
+            );
+            // The slot may have belonged to another atom, so every column is set. That includes linked values, if they
+            // are needed later in this step.
+            let cols: Vec<(wgpu::Buffer, Column, usize)> = self
+                .columns
+                .iter()
+                .filter(|(d, c)| {
+                    c.newer != Newer::Cpu
+                        && c.size > 0
+                        && (matches!(d.0, Key::Atom(_))
+                            || self.earlier.contains(d)
+                            || self.on_cpu_linked.contains(d))
+                })
+                .filter_map(|(_, c)| c.buf.clone().map(|b| (b, c.info, c.size)))
+                .collect();
+            for (buf, info, size) in cols {
+                let mut v = vec![0; size * atoms.len()];
+                (info.some)(w, &atoms, &mut v);
+                let v = self.write(&v);
+                self.run(&mut e, &pipe, &[&l, &v, &buf], atoms.len().div_ceil(64));
+            }
+        }
+        for (t, entities) in c.inserted.iter() {
+            let Some(col) = self.columns.get(&(Key::Atom(*t), None)) else {
+                continue;
+            };
+            let (Some(buf), false) = (col.buf.clone(), col.newer == Newer::Cpu || col.size == 0)
+            else {
+                continue;
+            };
+            let mut entities: Vec<Entity> = entities
+                .iter()
+                .copied()
+                .filter(|e| w.get_entity(*e).is_ok())
+                .collect();
+            entities.sort();
+            entities.dedup();
+            if entities.is_empty() {
+                continue;
+            }
+            let mut v = vec![0; col.size * entities.len()];
+            (col.info.some)(w, &entities, &mut v);
+            let (l, v) = (
+                list(self, &mut entities.iter().map(|e| slot(*e))),
+                self.write(&v),
+            );
+            self.run(&mut e, &pipe, &[&l, &v, &buf], entities.len().div_ceil(64));
+        }
+        self.submit(e);
+        *c = Changes::default();
+    }
+
+    fn small(&mut self, b: Buf, v: Vec<u8>) {
+        match self.small.get_mut(&b) {
+            Some((_, old)) if *old == v => {}
+            Some((buf, old)) if buf.size() as usize >= v.len() => {
+                self.queue.write_buffer(buf, 0, &v);
+                *old = v;
+            }
+            _ => {
+                let buf = buffer(&self.device, v.len());
+                self.queue.write_buffer(&buf, 0, &v);
+                self.small.insert(b, (buf, v));
+            }
+        }
+    }
+
+    fn dispatch(&mut self, w: &mut World, stages: &[Stage], mid_step: bool) {
+        if self.slots.is_empty() {
+            return;
+        }
+        let mut earlier: Vec<_> = self.earlier.iter().copied().collect();
+        earlier.sort();
+        let key = format!(
+            "{:?} {mid_step} {earlier:?} {:?} {}",
+            stages
+                .iter()
+                .map(|s| (
+                    s.name,
+                    &s.types,
+                    &s.filter,
+                    s.stream,
+                    s.over.as_ref().map(|o| (o.group, o.limit))
+                ))
+                .collect::<Vec<_>>(),
+            self.bits.len(),
+            self.on_cpu_linked.len()
+        );
+        let kernel = match self.kernels.get(&key) {
+            Some(k) => k.clone(),
+            None => {
+                let joined = self.library.join(
+                    stages,
+                    &Context {
+                        bits: &self.bits,
+                        earlier: &self.earlier,
+                        mid_step,
+                        on_cpu: &self.on_cpu_linked,
+                    },
+                );
+                if let Ok(dir) = std::env::var("ATOMECS_GPU_WGSL") {
+                    let path = format!("{dir}/kernel_{}.wgsl", self.counts.joined);
+                    std::fs::write(path, &joined.wgsl).expect("could not write ATOMECS_GPU_WGSL");
+                }
+                let pipe = compute(&self.device, &joined.wgsl);
+                self.counts.joined += 1;
+                self.counts.most_buffers = self.counts.most_buffers.max(joined.bufs.len());
+                self.log.push(
+                    stages
+                        .iter()
+                        .map(|s| {
+                            s.name.to_string()
+                                + &s.types.iter().map(|t| format!("<{t}>")).collect::<String>()
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" + "),
+                );
+                let k = Arc::new(Kernel { joined, pipe });
+                self.kernels.insert(key, k.clone());
+                k
+            }
+        };
+
+        // Lasers, fields and resources, as they were when the functions ran
+        for s in stages {
+            if let Some(o) = &s.over {
+                let n = self.others.entry(o.group).or_default();
+                *n = o.positions.iter().map(|p| p + 1).max().unwrap_or(0).max(*n);
+            }
+        }
+        let mut small: BTreeMap<Buf, Vec<u8>> = BTreeMap::new();
+        let mut runs: BTreeMap<TypeId, Vec<u32>> = BTreeMap::new();
+        let words = stages.len().div_ceil(32);
+        for (i, s) in stages.iter().enumerate() {
+            let n = s.over.as_ref().map(|o| self.others[&o.group]).unwrap_or(0);
+            if let Some(o) = &s.over {
+                // Runs over positions that have become empty too, so that their linked values return to the default.
+                let r = runs
+                    .entry(o.group)
+                    .or_insert_with(|| [vec![n as u32], vec![0; n * words]].concat());
+                for &p in &o.positions {
+                    r[1 + p * words + i / 32] |= 1 << (i % 32);
+                }
+            }
+            for (a, arg) in s.args.iter().enumerate() {
+                let b = Buf::Data(data(s, a));
+                match arg.key {
+                    Key::Resource(_) | Key::Random => {
+                        small.insert(b, arg.value.clone());
+                    }
+                    Key::Other(_) => {
+                        let v = small.entry(b).or_insert_with(|| vec![0; n * arg.size]);
+                        let positions = &s.over.as_ref().unwrap().positions;
+                        for (&p, x) in positions.iter().zip(arg.value.chunks(arg.size.max(1))) {
+                            v[p * arg.size..][..arg.size].copy_from_slice(x);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (g, r) in runs {
+            small.insert(Buf::Runs(g), le(&r));
+        }
+        for b in &kernel.joined.bufs {
+            if let Buf::Data(d @ (Key::Atom(_) | Key::Linked(_), _)) = b {
+                self.upload(w, *d);
+            } else if let Some(v) = small.remove(b) {
+                self.small(*b, v)
+            }
+        }
+        let bufs: Vec<wgpu::Buffer> = kernel
+            .joined
+            .bufs
+            .iter()
+            .map(|b| {
+                match b {
+                    Buf::Has => &self.has,
+                    Buf::Number => &self.number,
+                    Buf::Data(d @ (Key::Atom(_) | Key::Linked(_), _)) => {
+                        self.columns[d].buf.as_ref().unwrap()
+                    }
+                    b => &self.small[b].0,
+                }
+                .clone()
+            })
+            .collect();
+        let mut e = self.device.create_command_encoder(&Default::default());
+        self.run(
+            &mut e,
+            &kernel.pipe,
+            &bufs.iter().collect::<Vec<_>>(),
+            self.slots.len().div_ceil(256),
+        );
+        self.submit(e);
+        self.counts.dispatched += 1;
+        for d in &kernel.joined.written {
+            self.columns.get_mut(d).unwrap().newer = Newer::Gpu;
+            if matches!(d.0, Key::Linked(_)) {
+                self.earlier.insert(*d);
+            }
+        }
+    }
+
+    /// Makes sure that the GPU has the newest values. Columns are uploaded in full the first time, and after a CPU
+    /// system writes to them.
+    fn upload(&mut self, w: &mut World, d: Data) {
+        let n = self.slots.len();
+        let c = self.columns.get_mut(&d).unwrap();
+        if c.buf.is_some() && c.newer != Newer::Cpu {
+            return;
+        }
+        if c.buf.is_none() {
+            c.buf = Some(buffer(&self.device, c.size * n));
+            // Linked values are always written before they are read.
+            if matches!(d.0, Key::Linked(_)) {
+                return;
+            }
+        }
+        let mut v = vec![0; c.size * n];
+        (c.info.all)(w, &mut v);
+        self.queue.write_buffer(c.buf.as_ref().unwrap(), 0, &v);
+        c.newer = Newer::Neither;
+        self.counts.full_uploads += 1;
+    }
+
+    fn read(&mut self, b: &wgpu::Buffer, n: u64) -> Vec<u8> {
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: n,
+            mapped_at_creation: false,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        });
+        let mut e = self.device.create_command_encoder(&Default::default());
+        e.copy_buffer_to_buffer(b, 0, &staging, 0, n);
+        self.submit(e);
+        staging.map_async(wgpu::MapMode::Read, .., |r| r.unwrap());
+        self.wait();
+        let v = staging.get_mapped_range(..).unwrap().to_vec();
+        v
+    }
+
+    /// Copies to Bevy whatever the GPU has changed and the CPU is about to look at.
+    fn download(&mut self, w: &mut World, want: impl Fn(ComponentId) -> bool) {
+        let todo: Vec<Data> = self
+            .columns
+            .iter()
+            .filter(|(_, c)| {
+                c.newer == Newer::Gpu
+                    && c.size > 0
+                    && w.components().get_id(c.info.cpu).is_some_and(&want)
+            })
+            .map(|c| *c.0)
+            .collect();
+        for d in todo {
+            let (b, info, size) = {
+                let c = &self.columns[&d];
+                (c.buf.clone().unwrap(), c.info, c.size)
+            };
+            let used = self
+                .slots
+                .iter()
+                .rposition(|s| s.is_some())
+                .map_or(0, |x| x + 1);
+            if used == 0 {
+                continue;
+            }
+            let v = self.read(&b, (used * size) as u64);
+            (info.download)(w, &v);
+            self.columns.get_mut(&d).unwrap().newer = Newer::Neither;
+            self.counts.downloads += 1;
+        }
+    }
+}
+
+/// Changes to atoms not yet sent to the GPU
+#[derive(Default)]
+struct Changes {
+    /// New atoms, by slot
+    new: BTreeMap<usize, Entity>,
+    /// Components added to atoms
+    inserted: BTreeMap<TypeId, Vec<Entity>>,
+    /// Slots whose presence bits changed
+    touched: std::collections::BTreeSet<usize>,
+}
+
+/// Puts functions that Bevy ran in parallel into a fixed order, so that the order in which threads happened to record
+/// them does not make new kernels. Functions which use the same data in a way that conflicts were already ordered by
+/// Bevy, and stay in that order.
+fn canonical(ops: Vec<Op>) -> Vec<Op> {
+    let mut out = Vec::with_capacity(ops.len());
+    let mut run: Vec<Stage> = vec![];
+    let finish = |run: &mut Vec<Stage>, out: &mut Vec<Op>| {
+        let n = run.len();
+        let uses = |s: &Stage| -> Vec<(Key, bool)> {
+            s.args
+                .iter()
+                .filter(|a| matches!(a.key, Key::Atom(_) | Key::Linked(_)))
+                .map(|a| (a.key, a.write))
+                .collect()
+        };
+        let used: Vec<_> = run.iter().map(uses).collect();
+        let conflict = |i: usize, j: usize| {
+            used[i]
+                .iter()
+                .any(|(k, w)| used[j].iter().any(|(l, x)| k == l && (*w || *x)))
+        };
+        // Kahn's algorithm, taking the smallest name first.
+        let mut before = vec![0; n];
+        let mut after: Vec<Vec<usize>> = vec![vec![]; n];
+        for j in 0..n {
+            for i in 0..j {
+                if conflict(i, j) {
+                    before[j] += 1;
+                    after[i].push(j);
+                }
+            }
+        }
+        let name = |i: usize| (run[i].name, &run[i].types, run[i].stream, i);
+        let mut ready: std::collections::BTreeSet<_> =
+            (0..n).filter(|i| before[*i] == 0).map(name).collect();
+        let mut order = vec![];
+        while let Some(first) = ready.pop_first() {
+            let i = first.3;
+            order.push(i);
+            for &j in &after[i] {
+                before[j] -= 1;
+                if before[j] == 0 {
+                    ready.insert(name(j));
+                }
+            }
+        }
+        let mut stages: Vec<Option<Stage>> = run.drain(..).map(Some).collect();
+        out.extend(
+            order
+                .into_iter()
+                .map(|i| Op::Stage(stages[i].take().unwrap())),
+        );
+    };
+    for op in ops {
+        match op {
+            Op::Stage(s) => run.push(s),
+            other => {
+                finish(&mut run, &mut out);
+                out.push(other);
+            }
+        }
+    }
+    finish(&mut run, &mut out);
+    out
+}

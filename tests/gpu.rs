@@ -1,0 +1,170 @@
+//! Runs every kind of force on both backends, without random numbers, and checks that atoms end up in the same place.
+//!
+//! Needs a GPU, or a software one: `ATOMECS_GPU=llvmpipe cargo test --features gpu --test gpu`.
+use atomecs::atom::*;
+use atomecs::dipole::*;
+use atomecs::gravity::GravityConfiguration;
+use atomecs::initiate::NewlyCreated;
+use atomecs::integrator::Timestep;
+use atomecs::laser::{frame::Frame, gaussian::*, *};
+use atomecs::laser_cooling::force::EmissionForceOption;
+use atomecs::laser_cooling::photons_scattered::ScatteringFluctuationsOption;
+use atomecs::laser_cooling::*;
+use atomecs::magnetic::{force::MagneticDipole, quadrupole::*, uniform::*};
+use atomecs::simulation::SimulationBuilder;
+use atomecs::species::*;
+use bevy::prelude::*;
+use nalgebra::{Unit, Vector3 as V};
+
+const N: usize = 9;
+const STEPS: usize = 300;
+
+/// Final positions and velocities, by atom number
+fn run(gpu: bool) -> Vec<(V<f64>, V<f64>)> {
+    let mut b = SimulationBuilder::default();
+    b.add_plugins(LaserPlugin::<N>);
+    b.add_plugins(LaserCoolingPlugin::<Rubidium87_780D2, N>::default());
+    b.add_plugins(LaserCoolingPlugin::<Strontium88_461, N>::default());
+    b.add_plugins(DipolePlugin::<N>);
+    let mut app = b.build();
+    if gpu {
+        app.add_plugins(atomecs::gpu::GpuPlugin::default());
+    }
+    app.insert_resource(Timestep { delta: 1e-6 });
+    app.insert_resource(ScatteringFluctuationsOption::Off);
+    app.insert_resource(EmissionForceOption::Off);
+    app.insert_resource(GravityConfiguration {
+        apply_gravity: true,
+    });
+    let w = app.world_mut();
+    w.spawn((
+        QuadrupoleField3D::gauss_per_cm(18.2, V::z()),
+        Position::default(),
+    ));
+    w.spawn((
+        QuadrupoleField2D::gauss_per_cm(
+            3.0,
+            Unit::new_normalize(V::z()),
+            Unit::new_normalize(V::x()),
+        ),
+        Position {
+            pos: V::new(1e-4, 0.0, 0.0),
+        },
+    ));
+    w.spawn((
+        UniformMagneticField::gauss(V::new(0.1, 0.2, 0.0)),
+        Position::default(),
+    ));
+    let beam = |d: V<f64>| GaussianBeam {
+        intersection: V::new(1e-4, 0.0, 2e-4),
+        e_radius: 0.01,
+        power: 0.02,
+        direction: d,
+        rayleigh_range: 5.0,
+        ellipticity: 0.0,
+    };
+    let mut lasers = vec![];
+    for (d, p) in [
+        (V::x(), 1),
+        (-V::x(), 1),
+        (V::y(), 1),
+        (-V::y(), 1),
+        (V::z(), -1),
+        (-V::z(), -1),
+    ] {
+        lasers.push(
+            w.spawn((
+                beam(d),
+                CoolingLight::for_transition::<Rubidium87_780D2>(-6.0, p),
+            ))
+            .id(),
+        );
+    }
+    w.entity_mut(lasers[0])
+        .insert(CircularMask { radius: 2e-4 });
+    w.entity_mut(lasers[1]).insert((
+        Frame::from_direction(-V::x(), V::y()),
+        GaussianBeam {
+            ellipticity: 0.5,
+            ..beam(-V::x())
+        },
+    ));
+    w.spawn((
+        beam(V::x()),
+        CoolingLight::for_transition::<Strontium88_461>(-20.0, 1),
+    ));
+    w.spawn((
+        GaussianBeam {
+            e_radius: 60e-6,
+            power: 5.0,
+            ..beam(V::y())
+        },
+        DipoleLight {
+            wavelength: 1064e-9,
+        },
+        RequiresIntensityGradientCalculation,
+        Frame::from_direction(V::y(), V::x()),
+    ));
+    for i in 0..200u32 {
+        let r = |k: u32| ((i * 7919 + k * 104729) % 1009) as f64 / 504.5 - 1.0;
+        let mut a = w.spawn((
+            Atom,
+            NewlyCreated,
+            Force::default(),
+            Mass { value: 87.0 },
+            Position {
+                pos: V::new(r(1), r(2), r(3)) * 5e-4,
+            },
+            Velocity {
+                vel: V::new(r(4), r(5), r(6)),
+            },
+        ));
+        if i % 2 == 0 {
+            a.insert(Rubidium87_780D2);
+        } else {
+            a.insert(Strontium88_461);
+        }
+        if i % 3 == 0 {
+            a.insert(Polarizability::calculate_for(1064e-9, 461e-9, 32e6));
+        }
+        if i % 5 == 0 {
+            a.insert(MagneticDipole { mFgF: 1.0 });
+        }
+    }
+    for i in 0..STEPS {
+        // Lasers come and go.
+        if i == STEPS / 3 {
+            app.world_mut().despawn(lasers[2]);
+        }
+        if i == 2 * STEPS / 3 {
+            app.world_mut().spawn((
+                beam(V::y()),
+                CoolingLight::for_transition::<Rubidium87_780D2>(-8.0, 1),
+            ));
+        }
+        app.update();
+    }
+    if gpu {
+        atomecs::gpu::sync(app.world_mut());
+    }
+    let w = app.world_mut();
+    let mut q = w.query_filtered::<(&AtomNumber, &Position, &Velocity), With<Atom>>();
+    let mut v: Vec<_> = q.iter(w).map(|(n, p, v)| (n.0, p.pos, v.vel)).collect();
+    v.sort_by_key(|x| x.0);
+    v.into_iter().map(|(_, p, v)| (p, v)).collect()
+}
+
+#[test]
+fn gpu_matches_cpu() {
+    let (cpu, gpu) = (run(false), run(true));
+    assert_eq!(cpu.len(), gpu.len());
+    let mut worst = (0.0f64, 0.0f64);
+    for ((p, v), (q, u)) in cpu.iter().zip(&gpu) {
+        worst.0 = worst.0.max((p - q).amax());
+        worst.1 = worst.1.max((v - u).amax());
+    }
+    println!("largest difference: {:e} m, {:e} m/s", worst.0, worst.1);
+    // Atoms move by up to a few mm, at up to about 10 m/s. f32 keeps about 7 digits.
+    assert!(worst.0 < 1e-8, "positions differ by {:e} m", worst.0);
+    assert!(worst.1 < 1e-5, "velocities differ by {:e} m/s", worst.1);
+}
