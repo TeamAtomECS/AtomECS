@@ -7,7 +7,7 @@ pub use atomecs_macros::{gpu_component, per_atom};
 #[doc(hidden)]
 pub mod __kernel {
     pub use crate::real::{Always, Pack, Stored};
-    pub use atomecs_macros::module;
+    pub use atomecs_macros::{alias, module};
     #[cfg(target_arch = "spirv")]
     pub use spirv_std;
 }

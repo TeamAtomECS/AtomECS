@@ -2,6 +2,7 @@
 
 use super::transition::{TransitionComponent, TransitionStatus};
 use super::CoolingLight;
+use crate::clear::Clearable;
 use crate::laser::gaussian::GaussianBeam;
 use crate::laser::intensity::LaserIntensitySampler;
 use crate::laser_cooling::sampler::LaserDetuningSampler;
@@ -104,9 +105,10 @@ pub fn calculate_rate_coefficients<T: TransitionComponent>(
     rate.rate = scatter1 + scatter2 + scatter3;
 }
 
-/// The sum of the [RateCoefficient]s of all cooling lasers, for one atom.
+/// The sum of the [RateCoefficient]s of all cooling lasers, for one atom. Cleared each step, before
+/// [add_to_total_rate] adds each laser.
 #[gpu_component]
-#[derive(Clone, Copy, Default, Serialize, Component)]
+#[derive(Clone, Copy, Default, Clearable, Serialize, Component)]
 pub struct TotalRateCoefficient<T>
 where
     T: TransitionComponent,
@@ -115,12 +117,6 @@ where
     #[gpu(unit = 1.0 / SECOND)]
     pub rate: Real,
     phantom: PhantomData<T>,
-}
-
-/// Sets the total rate to zero, before [add_to_total_rate] adds each laser.
-#[per_atom(filter = With<T>)]
-pub fn clear_total_rate<T: TransitionComponent>(total: &mut TotalRateCoefficient<T>) {
-    total.rate = 0.0;
 }
 
 /// Adds the rate of each cooling laser to the [TotalRateCoefficient].
@@ -265,7 +261,7 @@ pub mod tests {
         app.add_systems(
             Update,
             (
-                clear_total_rate::<Strontium88_461>,
+                crate::clear::clear_values::<TotalRateCoefficient<Strontium88_461>>,
                 add_to_total_rate::<LASER_COUNT, Strontium88_461>,
             )
                 .chain(),

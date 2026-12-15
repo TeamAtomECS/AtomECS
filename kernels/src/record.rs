@@ -281,7 +281,10 @@ impl Arg {
             name: "Random",
             write: false,
             size: 12,
-            value: [seed, step, rounds].iter().flat_map(|x| x.to_le_bytes()).collect(),
+            value: [seed, step, rounds]
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect(),
             column: None,
         }
     }
@@ -331,16 +334,31 @@ pub struct Stage {
     pub over: Option<Over>,
     /// Identifies the random numbers of this function, see [crate::random].
     pub stream: u32,
+    /// The function is [clear_values](crate::clear::clear_values): it sets its one argument, for every atom that has
+    /// it, to a value that does not depend on what was there before.
+    pub clear: bool,
     /// The components that `filter` looks at
     pub watch: Vec<Watch>,
 }
 
-/// The last part of the name of a type, without its parameters: `Strontium88_461` for
-/// `atomecs::species::Strontium88_461`. Kernels for a type are found by it.
-pub fn short_name<T>() -> &'static str {
+/// The last part of the name of a type, and of each of its parameters: `Strontium88_461` for
+/// `atomecs::species::Strontium88_461`, and `Total_Strontium88_461` for `Total<Strontium88_461>`. Kernels for a type
+/// are found by it.
+pub fn short_name<T>() -> String {
+    // `a::Total<b::Rb87, 3>` is `Total_Rb87_3`, as kernel modules are named by `#[per_atom]`.
     let name = std::any::type_name::<T>();
-    let name = &name[..name.find('<').unwrap_or(name.len())];
-    &name[name.rfind("::").map_or(0, |i| i + 2)..]
+    let mut out = String::new();
+    for part in name
+        .split(['<', '>', ','])
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        if !out.is_empty() {
+            out.push('_');
+        }
+        out.push_str(&part[part.rfind("::").map_or(0, |i| i + 2)..]);
+    }
+    out
 }
 
 /// What happened, in order. An atom that was added after a function ran is not seen by that function, as on the CPU.
@@ -370,5 +388,23 @@ impl GpuQueue {
         if !self.quiet {
             self.ops.get_mut().unwrap().push(op)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::short_name;
+
+    struct Total<T, const N: usize>(T);
+    struct Rb87;
+
+    #[test]
+    fn test_short_name() {
+        assert_eq!(short_name::<Rb87>(), "Rb87");
+        assert_eq!(short_name::<Total<Rb87, 3>>(), "Total_Rb87_3");
+        assert_eq!(
+            short_name::<Total<Total<Rb87, 1>, 2>>(),
+            "Total_Total_Rb87_1_2"
+        );
     }
 }

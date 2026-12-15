@@ -1,6 +1,7 @@
 //! Calculation of scattering events of photons with atoms
 
 use super::transition::TransitionComponent;
+use crate::clear::Clearable;
 use crate::integrator::Timestep;
 use crate::laser_cooling::rate::{RateCoefficient, TotalRateCoefficient};
 use crate::laser_cooling::twolevel::TwoLevelPopulation;
@@ -25,7 +26,7 @@ cpu! {
 /// This is an early estimation used to determine the more precise `ExpectedPhotonsScattered`
 /// afterwards.
 #[gpu_component]
-#[derive(Clone, Copy, Serialize, Component)]
+#[derive(Clone, Copy, Serialize, Component, Default, Clearable)]
 pub struct TotalPhotonsScattered<T>
 where
     T: TransitionComponent,
@@ -35,19 +36,6 @@ where
     phantom: PhantomData<T>,
 }
 
-cpu! {
-    impl<T> Default for TotalPhotonsScattered<T>
-    where
-        T: TransitionComponent,
-    {
-        fn default() -> Self {
-            TotalPhotonsScattered {
-                total: f64::NAN,
-                phantom: PhantomData,
-            }
-        }
-    }
-}
 
 /// Calcutates the total number of photons scattered in one iteration step
 ///
@@ -234,23 +222,16 @@ pub fn calculate_actual_photons_scattered<T: TransitionComponent>(
     };
 }
 
-/// The number of photons actually scattered by the atom from all beams. The sum of [ActualPhotonsScattered].
+/// The number of photons actually scattered by the atom from all beams. The sum of [ActualPhotonsScattered]. Cleared
+/// each step, before [add_to_total_actual_photons] adds each laser.
 #[gpu_component]
-#[derive(Clone, Copy, Default, Serialize, Component)]
+#[derive(Clone, Copy, Default, Clearable, Serialize, Component)]
 pub struct TotalActualPhotonsScattered<T>
 where
     T: TransitionComponent,
 {
     pub total: Real,
     phantom: PhantomData<T>,
-}
-
-/// Sets the total to zero, before [add_to_total_actual_photons] adds each laser.
-#[per_atom]
-pub fn clear_total_actual_photons<T: TransitionComponent>(
-    total: &mut TotalActualPhotonsScattered<T>,
-) {
-    total.total = 0.0;
 }
 
 /// Adds the photons of each cooling laser to [TotalActualPhotonsScattered].

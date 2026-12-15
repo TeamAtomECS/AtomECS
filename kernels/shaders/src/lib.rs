@@ -69,6 +69,7 @@ macro_rules! transition {
     ($name:ident, $t:ident) => {
         pub mod $name {
             use atomecs::atom::*;
+            use atomecs::clear::*;
             use atomecs::integrator::*;
             use atomecs::laser::gaussian::*;
             use atomecs::laser::intensity::*;
@@ -88,16 +89,36 @@ macro_rules! transition {
             atomecs::calculate_zeeman_shift_kernel!($t);
             atomecs::calculate_laser_detuning_kernel!($t);
             atomecs::calculate_rate_coefficients_kernel!($t);
-            atomecs::clear_total_rate_kernel!($t);
             atomecs::add_to_total_rate_kernel!($t);
             atomecs::calculate_two_level_population_kernel!($t);
             atomecs::calculate_mean_total_photons_scattered_kernel!($t);
             atomecs::calculate_expected_photons_scattered_kernel!($t);
             atomecs::calculate_actual_photons_scattered_kernel!($t);
-            atomecs::clear_total_actual_photons_kernel!($t);
             atomecs::add_to_total_actual_photons_kernel!($t);
             atomecs::calculate_absorption_forces_kernel!($t);
             atomecs::calculate_emission_forces_kernel!($t);
+
+            // Each use of a macro needs a module of its own.
+            pub mod clear_zeeman {
+                use super::*;
+                atomecs::clear_values_kernel!(ZeemanShiftSampler<$t>);
+            }
+            pub mod clear_total_rate {
+                use super::*;
+                atomecs::clear_values_kernel!(TotalRateCoefficient<$t>);
+            }
+            pub mod clear_two_level {
+                use super::*;
+                atomecs::clear_values_kernel!(TwoLevelPopulation<$t>);
+            }
+            pub mod clear_total_photons {
+                use super::*;
+                atomecs::clear_values_kernel!(TotalPhotonsScattered<$t>);
+            }
+            pub mod clear_total_actual_photons {
+                use super::*;
+                atomecs::clear_values_kernel!(TotalActualPhotonsScattered<$t>);
+            }
         }
     };
 }

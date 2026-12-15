@@ -7,8 +7,8 @@ use syn::{
     parse::{Parse, ParseStream, Parser},
     parse_macro_input, parse_quote,
     spanned::Spanned,
-    Data, DeriveInput, Error, Expr, Fields, FnArg, GenericArgument, GenericParam, Ident, ItemFn, ItemStruct, LitInt,
-    Member, Pat, PathArguments, Result, Token, Type,
+    Data, DeriveInput, Error, Expr, Fields, FnArg, GenericArgument, GenericParam, Ident, ItemFn,
+    ItemStruct, LitInt, Member, Pat, PathArguments, Result, Token, Type,
 };
 
 /// Turns a function of one atom into a system that runs it for every atom. See `atomecs::per_atom`.
@@ -383,14 +383,17 @@ fn argument(arg: &mut FnArg) -> Result<Arg> {
 fn system(attributes: Tokens, mut item: ItemFn) -> Result<Tokens> {
     let (mut filter, mut other_filter): (Type, Type) = (parse_quote!(()), parse_quote!(()));
     let mut filters_others = None;
+    let mut clear = None;
     syn::meta::parser(|meta| {
-        if meta.path.is_ident("filter") {
+        if meta.path.is_ident("clear") {
+            clear = Some(meta.path.span());
+        } else if meta.path.is_ident("filter") {
             filter = meta.value()?.parse()?;
         } else if meta.path.is_ident("other_filter") {
             filters_others = Some(meta.path.span());
             other_filter = meta.value()?.parse()?;
         } else {
-            return Err(meta.error("expected `filter = ...` or `other_filter = ...`"));
+            return Err(meta.error("expected `filter = ...`, `other_filter = ...` or `clear`"));
         }
         Ok(())
     })
@@ -412,6 +415,17 @@ fn system(attributes: Tokens, mut item: ItemFn) -> Result<Tokens> {
             "this function has no `#[other]` or `#[linked]` arguments",
         ));
     }
+    // `clear` is for `atomecs::clear::clear_values`: the GPU backend relies on it to set its one argument without
+    // looking at what was there before.
+    if let Some(span) = clear {
+        if args.len() != 1 || args[0].role != Role::Atom || !args[0].write {
+            return Err(Error::new(
+                span,
+                "`clear` needs exactly one argument, `&mut` a component of the atom",
+            ));
+        }
+    }
+    let clears = clear.is_some();
 
     // Everything the generated system refers to
     let lib = quote!(::atomecs::per_atom::__macro);
@@ -598,7 +612,7 @@ fn system(attributes: Tokens, mut item: ItemFn) -> Result<Tokens> {
     let kinds = item.sig.generics.params.iter().filter_map(|p| match p {
         GenericParam::Type(t) if relevant.contains(&t.ident) => {
             let t = &t.ident;
-            Some(quote!(::std::string::String::from(#lib::short_name::<#t>())))
+            Some(quote!(#lib::short_name::<#t>()))
         }
         GenericParam::Const(c) => {
             let c = &c.ident;
@@ -619,6 +633,7 @@ fn system(attributes: Tokens, mut item: ItemFn) -> Result<Tokens> {
                 filter: <#filter as #lib::AtomFilter>::condition(),
                 over: #over,
                 stream: #stream_value,
+                clear: #clears,
                 watch: {
                     let mut watch = ::std::vec::Vec::new();
                     <#filter as #lib::AtomFilter>::watch(&mut watch);
@@ -691,7 +706,8 @@ fn system(attributes: Tokens, mut item: ItemFn) -> Result<Tokens> {
 /// For GPU kernels: the function over one atom, and a macro that makes a kernel of it.
 ///
 /// `name_kernel!(Type1, Type2, 100)` makes the kernel `name::Type1::Type2::_100::kernel`, for the given generic
-/// parameters, in order. Types must be names in scope, and constants integers. Type parameters which only choose
+/// parameters, in order. Types must be in scope, and constants integers. A generic type such as `Total<Rb87>` makes
+/// the module `Total_Rb87`; see [type_module]. Type parameters which only choose
 /// entities are left out. Each argument is its own
 /// buffer, holding one value. The GPU backend joins kernels into one, and points each argument at the right
 /// value for the atom; see `atomecs::gpu`.
@@ -726,10 +742,11 @@ fn kernel(
         match p {
             GenericParam::Type(t) if relevant.contains(&t.ident) => {
                 let t = &t.ident;
-                params.push(quote!(#dollar #t:ident));
-                // Inside the modules, the name means the module. The type is where the macro was used.
-                let up = std::iter::repeat_n(quote!(super::), depth + 1);
-                defines.push(quote!(type #t = #(#up)* #dollar #t;));
+                params.push(quote!(#dollar #t:ty));
+                let depth = LitInt::new(&(depth + 1).to_string(), Span::call_site());
+                defines.push(quote!(
+                    ::atomecs::per_atom::__kernel::alias! { #t; #depth; #dollar #t }
+                ));
                 modules.push(quote!(#dollar #t));
                 generic_args.push(t);
             }
@@ -817,8 +834,78 @@ fn kernel(
     })
 }
 
+/// The module of a kernel for a type: its name, and for a generic type the names of its arguments after it, as in
+/// `Total_Rb87` for `Total<Rb87>`. Must agree with `short_name` in `atomecs::record`.
+fn type_module(ty: &Type) -> Result<Ident> {
+    fn name(ty: &Type, out: &mut String) -> Result<()> {
+        match ty {
+            Type::Group(g) => name(&g.elem, out),
+            Type::Paren(p) => name(&p.elem, out),
+            Type::Path(p) if p.qself.is_none() => {
+                let last = p.path.segments.last().unwrap();
+                out.push_str(&last.ident.to_string());
+                if let PathArguments::AngleBracketed(args) = &last.arguments {
+                    for a in &args.args {
+                        match a {
+                            GenericArgument::Type(t) => {
+                                out.push('_');
+                                name(t, out)?;
+                            }
+                            GenericArgument::Const(Expr::Lit(l)) => {
+                                out.push('_');
+                                out.push_str(&quote!(#l).to_string());
+                            }
+                            _ => return Err(Error::new(a.span(), "expected a type or an integer")),
+                        }
+                    }
+                }
+                Ok(())
+            }
+            _ => Err(Error::new(ty.span(), "expected the name of a type")),
+        }
+    }
+    let mut out = String::new();
+    name(ty, &mut out)?;
+    Ok(Ident::new(&out, ty.span()))
+}
+
+/// The type itself if it is a single name, else `None`.
+fn single_name(ty: &Type) -> Option<&Ident> {
+    match ty {
+        Type::Group(g) => single_name(&g.elem),
+        Type::Path(p) if p.qself.is_none() => p.path.get_ident(),
+        _ => None,
+    }
+}
+
+/// `alias! { T; 3; Type }` is `type T = Type;` inside the modules of a kernel. A type that is a single name is also the
+/// name of one of those modules, so is found 3 modules up, where the kernel macro was used. Used by kernels.
+#[doc(hidden)]
+#[proc_macro]
+pub fn alias(input: TokenStream) -> TokenStream {
+    struct Alias(Ident, usize, Type);
+    impl Parse for Alias {
+        fn parse(input: ParseStream) -> Result<Self> {
+            let name = input.parse()?;
+            input.parse::<Token![;]>()?;
+            let depth = input.parse::<LitInt>()?.base10_parse()?;
+            input.parse::<Token![;]>()?;
+            Ok(Alias(name, depth, input.parse()?))
+        }
+    }
+    let Alias(name, depth, ty) = parse_macro_input!(input as Alias);
+    match single_name(&ty) {
+        Some(single) => {
+            let up = std::iter::repeat_n(quote!(super::), depth);
+            quote!(type #name = #(#up)* #single;)
+        }
+        None => quote!(type #name = #ty;),
+    }
+    .into()
+}
+
 /// `module! { Name; items }` is `pub mod Name { use super::*; items }`, and `module! { 100; items }` is the same with the
-/// module called `_100`. Used by kernels.
+/// module called `_100`. A generic type is named as in [type_module]. Used by kernels.
 #[doc(hidden)]
 #[proc_macro]
 pub fn module(input: TokenStream) -> TokenStream {
@@ -828,7 +915,7 @@ pub fn module(input: TokenStream) -> TokenStream {
             let name = match input.parse::<syn::Lit>() {
                 Ok(syn::Lit::Int(i)) => format_ident!("_{}", i.base10_digits()),
                 Ok(other) => return Err(Error::new(other.span(), "expected an integer")),
-                Err(_) => input.parse::<Ident>()?,
+                Err(_) => type_module(&input.parse::<Type>()?)?,
             };
             input.parse::<Token![;]>()?;
             Ok(Module(name, input.parse()?))
