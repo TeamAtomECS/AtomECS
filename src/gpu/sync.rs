@@ -47,9 +47,11 @@ pub(super) fn sync(
         if pending {
             g.flush(w, true);
         }
-        g.download(w, |id| {
-            everything || reads.contains(&id) || writes.contains(&id)
-        });
+        g.download(
+            w,
+            |id| everything || reads.contains(&id) || writes.contains(&id),
+            everything,
+        );
         for c in g.columns.values_mut() {
             if w.components()
                 .get_id(c.info.cpu)
