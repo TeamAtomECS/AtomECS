@@ -96,6 +96,7 @@ mod host {
         pub use crate::integrator::AtomECSBatchStrategy;
         pub use crate::random::{stream, RandomSource};
         pub use crate::record::{short_name, Arg, AtomFilter, GpuQueue, Over, Stage};
+        pub use bevy::ecs::component::{Component, Mutable};
         pub use bevy::ecs::query::ArchetypeFilter;
         pub use bevy::prelude::{Query, Res, With, Without};
 

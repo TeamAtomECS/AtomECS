@@ -299,21 +299,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "atomecs-derive"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4c9b47ee1db80c85b592461fec76d799896e94318ef9797e0f8f8bc77010c02"
-dependencies = [
- "quote",
- "syn 1.0.91",
-]
-
-[[package]]
 name = "atomecs-kernels"
 version = "0.1.0"
 dependencies = [
  "assert_approx_eq",
- "atomecs-derive",
  "atomecs-macros",
  "bevy",
  "bevy_ecs",
@@ -3415,17 +3404,6 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
-
-[[package]]
-name = "syn"
-version = "1.0.91"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b683b2b825c8eef438b77c36a06dc262294da3d5a5813fac20da149241dcd44d"
-dependencies = [
- "proc-macro2",
- "quote",
- "unicode-xid",
-]
 
 [[package]]
 name = "syn"

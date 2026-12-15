@@ -13,6 +13,7 @@
 /// Kernels that do not depend on the transition.
 pub mod common {
     use atomecs::atom::*;
+    use atomecs::clear::*;
     use atomecs::dipole::force::*;
     use atomecs::dipole::*;
     use atomecs::gravity::*;
@@ -31,9 +32,7 @@ pub mod common {
 
     atomecs::velocity_verlet_integrate_position_kernel!();
     atomecs::velocity_verlet_integrate_velocity_kernel!();
-    atomecs::clear_force_kernel!();
     atomecs::apply_gravitational_forces_kernel!();
-    atomecs::clear_magnetic_field_sampler_kernel!();
     atomecs::calculate_magnetic_field_magnitude_kernel!();
     atomecs::calculate_magnetic_field_magnitude_gradient_kernel!();
     atomecs::apply_magnetic_forces_kernel!();
@@ -54,6 +53,14 @@ pub mod common {
     pub mod uniform {
         use super::*;
         atomecs::calculate_field_contributions_kernel!(UniformMagneticField, 0);
+    }
+    pub mod clear_force {
+        use super::*;
+        atomecs::clear_values_kernel!(Force);
+    }
+    pub mod clear_magnetic_field_sampler {
+        use super::*;
+        atomecs::clear_values_kernel!(MagneticFieldSampler);
     }
 }
 

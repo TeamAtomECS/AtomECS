@@ -48,7 +48,8 @@
 
 use crate::atom::Force;
 use crate::initiate::InitiateSet;
-use crate::integrator::{clear_force, velocity_verlet_integrate_velocity, IntegrationSet};
+use crate::clear::clear_values;
+use crate::integrator::{velocity_verlet_integrate_velocity, IntegrationSet};
 use crate::laser::LaserSystemsSet;
 use crate::magnetic::MagneticSystemsSet;
 use bevy::ecs::schedule::graph::{DiGraph, Direction};
@@ -163,7 +164,7 @@ impl ScheduleBuildPass for CheckForceSystemsPass {
     ) -> Result<(), ScheduleBuildError> {
         let force = world.register_component::<Force>();
         let integrator = [
-            IntoSystem::into_system(clear_force).system_type(),
+            IntoSystem::into_system(clear_values::<Force>).system_type(),
             IntoSystem::into_system(velocity_verlet_integrate_velocity).system_type(),
         ];
 

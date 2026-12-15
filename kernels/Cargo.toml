@@ -17,7 +17,6 @@ int64 = []
 spirv-std = "0.11.0"
 
 [target.'cfg(not(target_arch = "spirv"))'.dependencies]
-atomecs-derive = "0.1.0"
 bevy = { version = "0.20.1", default-features = false, features = ["multi_threaded"] }
 # Bevy's derive macros name `bevy_ecs` when `bevy` is not an ordinary dependency.
 bevy_ecs = "0.20.1"

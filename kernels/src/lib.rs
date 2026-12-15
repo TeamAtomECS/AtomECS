@@ -16,6 +16,7 @@ macro_rules! cpu {
 }
 
 pub mod atom;
+pub mod clear;
 pub mod constant;
 pub mod dipole;
 #[cfg(not(target_arch = "spirv"))]

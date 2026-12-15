@@ -3,6 +3,7 @@
 use bevy::prelude::*;
 
 use crate::{
+    clear::clear_values,
     gravity::apply_gravitational_forces,
     initiate::NewlyCreated,
     schedule::{configure_simulation_sets, SimulationSet},
@@ -48,7 +49,7 @@ impl Plugin for MagneticsPlugin {
         app.add_systems(Update,
             (
                 top::rotate_uniform_fields.in_set(SimulationSet::Ramp),
-                clear_magnetic_field_sampler
+                clear_values::<MagneticFieldSampler>
                     .in_set(SimulationSet::SampleFields)
                     .before(MagneticSystemsSet::SampleFields),
                 // These all write to the sampler so cannot overlap. Chain them, so that rounding is reproducible.

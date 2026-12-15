@@ -1,6 +1,6 @@
 [package]
 name = "atomecs-macros"
-description = "The `#[per_atom]` macro of AtomECS."
+description = "The macros of AtomECS: `#[per_atom]`, `#[gpu_component]`, and derives."
 repository = "https://github.com/TeamAtomECS/AtomECS"
 version = "0.1.0"
 edition = "2021"

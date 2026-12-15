@@ -1,5 +1,7 @@
 //! Implements systems to integrate trajectories.
 
+use crate::atom::Force;
+use crate::clear::clear_values;
 use crate::initiate::{InitiateSet, NewlyCreated};
 use crate::random::RandomSeed;
 use crate::schedule::configure_simulation_sets;
@@ -36,7 +38,8 @@ impl Plugin for IntegrationPlugin {
             (
                 increment_step,
                 velocity_verlet_integrate_position,
-                clear_force,
+                // Force is zero at the start of each step, before systems add to it.
+                clear_values::<Force>,
             )
                 .chain()
                 .in_set(IntegrationSet::BeginIntegration),

@@ -4,7 +4,7 @@
 //!
 //! See the repository [readme](https://github.com/TeamAtomECS/AtomEC) for more information.
 
-// `#[per_atom]` refers to `::atomecs`, so that it works here and in crates which use AtomECS.
+// `#[per_atom]` and the derives refer to `::atomecs`, so that they work here and in crates which use AtomECS.
 extern crate self as atomecs;
 
 // The physics of a single atom is in the `kernels` crate.
@@ -13,6 +13,7 @@ pub use atomecs_kernels::{atom, constant, gpu_data, maths, real, record, transit
 
 pub mod atom_sources;
 pub mod bevy_bridge;
+pub mod clear;
 pub mod collisions;
 pub mod destructor;
 pub mod dipole;

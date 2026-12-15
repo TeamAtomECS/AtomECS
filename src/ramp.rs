@@ -8,6 +8,17 @@
 //!
 //! Only components which implement the `Lerp` trait can be ramped.
 //! You can either explicitly implement this trait for your types, or use `[#derive(Clone,Lerp)]`.
+//!
+//! ```
+//! use atomecs::ramp::Lerp;
+//!
+//! #[derive(Clone, Lerp)]
+//! struct Detuning {
+//!     megahertz: f64,
+//! }
+//! let half = Detuning { megahertz: 0.0 }.lerp(&Detuning { megahertz: 4.0 }, 0.5);
+//! assert_eq!(half.megahertz, 2.0);
+//! ```
 //! The derive implementation is crude, and assumes:
 //!   * The struct implements `Clone`.
 //!   * The fields can all be multiplied by an f64 and added (eg `f64` and `Vector3<f64>` types).

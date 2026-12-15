@@ -88,12 +88,6 @@ pub fn velocity_verlet_integrate_velocity(
         (force.force + old_force.0.force) / (constant::AMU * mass.value) / 2.0 * timestep.delta;
 }
 
-/// Resets force to zero at the start of each simulation step.
-#[per_atom]
-pub fn clear_force(force: &mut Force) {
-    force.force = Vector3::zeros();
-}
-
 /// Stores the value of the force calculation from the previous frame.
 #[gpu_component]
 #[derive(Component, Default, Clone, Copy)]

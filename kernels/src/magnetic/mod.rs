@@ -1,5 +1,6 @@
 //! Magnetic fields, and their force on atoms.
 
+use crate::clear::Clearable;
 use crate::per_atom::{gpu_component, per_atom};
 #[allow(unused_imports)]
 use crate::real::{self, *, Real, Vector3};
@@ -14,9 +15,10 @@ pub mod force;
 pub mod quadrupole;
 pub mod uniform;
 
-/// A component that stores the magnetic field at an entity's location.
+/// A component that stores the magnetic field at an entity's location. Cleared at the start of each step, before the
+/// fields add to it.
 #[gpu_component]
-#[derive(Copy, Clone, Component)]
+#[derive(Copy, Clone, Component, Default, Clearable)]
 pub struct MagneticFieldSampler {
     /// Vector representing the magnetic field components along x,y,z in units of Tesla.
     #[gpu(unit = TESLA)]
@@ -54,26 +56,6 @@ cpu! {
             )
         }
     }
-
-    impl Default for MagneticFieldSampler {
-        fn default() -> Self {
-            MagneticFieldSampler {
-                field: Vector3::new(0.0, 0.0, 0.0),
-                magnitude: 0.0,
-                gradient: Vector3::new(0.0, 0.0, 0.0),
-                jacobian: Matrix3::zeros(),
-            }
-        }
-    }
-}
-
-/// System that clears the magnetic field samplers each frame.
-#[per_atom]
-pub fn clear_magnetic_field_sampler(sampler: &mut MagneticFieldSampler) {
-    sampler.field = Vector3::zeros();
-    sampler.magnitude = 0.0;
-    sampler.gradient = Vector3::zeros();
-    sampler.jacobian = Matrix3::zeros();
 }
 
 /// System that calculates the magnitude of the magnetic field.

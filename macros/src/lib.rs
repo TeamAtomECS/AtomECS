@@ -1,4 +1,5 @@
-//! The `#[per_atom]` and `#[gpu_component]` macros of AtomECS. Use them through `atomecs`, which explains how.
+//! The macros of AtomECS: `#[per_atom]`, `#[gpu_component]`, and the derives `Lerp` and `Clearable`. Use them through
+//! `atomecs`, which explains how, and re-exports each derive next to its trait.
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as Tokens};
 use quote::{format_ident, quote};
@@ -6,7 +7,7 @@ use syn::{
     parse::{Parse, ParseStream, Parser},
     parse_macro_input, parse_quote,
     spanned::Spanned,
-    Error, Expr, Fields, FnArg, GenericArgument, GenericParam, Ident, ItemFn, ItemStruct, LitInt,
+    Data, DeriveInput, Error, Expr, Fields, FnArg, GenericArgument, GenericParam, Ident, ItemFn, ItemStruct, LitInt,
     Member, Pat, PathArguments, Result, Token, Type,
 };
 
@@ -49,6 +50,19 @@ fn component(mut item: ItemStruct) -> Result<Tokens> {
     // The struct in kernels: only documentation is kept of its attributes.
     let mut gpu = item.clone();
     gpu.attrs.retain(|a| a.path().is_ident("doc"));
+    // Derives which kernels use too. Others, such as `Component`, are only for the CPU.
+    let mut kept = vec![];
+    for attr in item.attrs.iter().filter(|a| a.path().is_ident("derive")) {
+        attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("Default") || meta.path.is_ident("Clearable") {
+                kept.push(meta.path);
+            }
+            Ok(())
+        })?;
+    }
+    if !kept.is_empty() {
+        gpu.attrs.push(parse_quote!(#[derive(#(#kept),*)]));
+    }
     let mut has_bool = false;
     for (i, (field, gpu_field)) in item
         .fields
@@ -618,6 +632,12 @@ fn system(attributes: Tokens, mut item: ItemFn) -> Result<Tokens> {
         let ty = &a.ty;
         quote!(#ty: #lib::GpuData,)
     });
+    // So that an argument's type can be a type parameter, as in `clear_values<T>(value: &mut T)`. The GPU backend
+    // needs every component of an atom to be mutable, to copy values back.
+    let component_bounds = with(Role::Atom).map(|a| {
+        let ty = &a.ty;
+        quote!(#ty: #lib::Component<Mutability = #lib::Mutable>,)
+    });
 
     // Mark each component as changed once, rather than for every laser.
     let writes = args
@@ -645,6 +665,7 @@ fn system(attributes: Tokens, mut item: ItemFn) -> Result<Tokens> {
             #other_filter: #lib::ArchetypeFilter,
             // Every argument can be sent to the GPU.
             #(#gpu_bounds)*
+            #(#component_bounds)*
             #(#predicates,)*
         {
             #[inline]
@@ -819,6 +840,65 @@ pub fn module(input: TokenStream) -> TokenStream {
         pub mod #name {
             use super::*;
             #items
+        }
+    }
+    .into()
+}
+
+/// Implements `atomecs::ramp::Lerp` by interpolating each named field.
+///
+/// The type must implement `Clone`, and each field must support `f64 * field` and `field * f64` and `+`.
+#[proc_macro_derive(Lerp)]
+pub fn derive_lerp(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    let name = &input.ident;
+    let fields = match &input.data {
+        Data::Struct(data) => match &data.fields {
+            Fields::Named(named) => named.named.iter().map(|f| f.ident.clone().unwrap()),
+            _ => {
+                return syn::Error::new_spanned(
+                    name,
+                    "Lerp can only be derived for structs with named fields",
+                )
+                .to_compile_error()
+                .into()
+            }
+        },
+        _ => {
+            return syn::Error::new_spanned(name, "Lerp can only be derived for structs")
+                .to_compile_error()
+                .into()
+        }
+    };
+    let (generics, types, bounds) = input.generics.split_for_impl();
+    quote! {
+        impl #generics ::atomecs::ramp::Lerp<#name #types> for #name #types #bounds {
+            fn lerp(&self, other: &Self, amount: f64) -> Self {
+                let mut output = self.clone();
+                #(output.#fields = self.#fields * (1.0 - amount) + amount * other.#fields;)*
+                output
+            }
+        }
+    }
+    .into()
+}
+
+/// Implements `atomecs::clear::Clearable` with the type's `Default`.
+#[proc_macro_derive(Clearable)]
+pub fn derive_clearable(input: TokenStream) -> TokenStream {
+    let mut input = parse_macro_input!(input as DeriveInput);
+    input
+        .generics
+        .make_where_clause()
+        .predicates
+        .push(parse_quote!(Self: ::core::default::Default));
+    let name = &input.ident;
+    let (generics, types, bounds) = input.generics.split_for_impl();
+    quote! {
+        impl #generics ::atomecs::clear::Clearable for #name #types #bounds {
+            fn cleared() -> Self {
+                ::core::default::Default::default()
+            }
         }
     }
     .into()

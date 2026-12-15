@@ -1,5 +1,6 @@
 //! Common atom components and systems.
 
+use crate::clear::Clearable;
 use crate::per_atom::gpu_component;
 #[allow(unused_imports)]
 use crate::real::{self, Real, Vector3, *};
@@ -69,23 +70,16 @@ cpu! {
 /// Force applied to an entity, with respect to cartesian x,y,z axes.
 ///
 /// SI units (Newtons)
+///
+/// Cleared at the start of each step, before systems add to it.
 #[gpu_component]
-#[derive(Copy, Clone, Component)]
+#[derive(Copy, Clone, Component, Default, Clearable)]
 pub struct Force {
     /// force vector in 3D in units of N
     #[gpu(unit = NEWTON)]
     pub force: Vector3,
 }
 
-cpu! {
-    impl Default for Force {
-        fn default() -> Self {
-            Force {
-                force: Vector3::new(0.0, 0.0, 0.0),
-            }
-        }
-    }
-}
 
 /// Inertial and Gravitational mass of an entity
 ///
