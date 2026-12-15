@@ -168,6 +168,12 @@ cpu! {
         step: Res<'w, Step>,
     }
     impl RandomSource<'_> {
+        pub fn seed(&self) -> u32 {
+            self.seed.0
+        }
+        pub fn step(&self) -> u32 {
+            self.step.n as u32
+        }
         /// `lane` is different for each laser.
         #[inline]
         pub fn get(&self, stream: u32, atom: &AtomNumber, lane: u32) -> Random {

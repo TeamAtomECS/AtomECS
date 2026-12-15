@@ -8,13 +8,16 @@
 extern crate self as atomecs;
 
 // The physics of a single atom is in the `kernels` crate.
-pub use atomecs_kernels::{atom, constant, maths, transition};
+pub use atomecs_kernels::per_atom::gpu_component;
+pub use atomecs_kernels::{atom, constant, gpu_data, maths, real, record, transition};
 
 pub mod atom_sources;
+pub mod bevy_bridge;
 pub mod collisions;
 pub mod destructor;
 pub mod dipole;
-pub mod bevy_bridge;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 pub mod gravity;
 pub mod initiate;
 pub mod integration_tests;

@@ -31,4 +31,6 @@ pub mod per_atom;
 pub mod ramp;
 pub mod random;
 pub mod real;
+#[cfg(not(target_arch = "spirv"))]
+pub mod record;
 pub mod species;

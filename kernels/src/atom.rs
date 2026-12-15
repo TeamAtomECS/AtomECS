@@ -2,9 +2,10 @@
 
 use crate::per_atom::gpu_component;
 #[allow(unused_imports)]
-use crate::real::{self, *, Real, Vector3};
+use crate::real::{self, Real, Vector3, *};
 
 cpu! {
+    use crate::record::{GpuQueue, Op};
     use bevy::ecs::{lifecycle::HookContext, world::DeferredWorld};
     use bevy::prelude::*;
     use std::fmt;
@@ -102,7 +103,7 @@ cpu! {
     ///
     /// Systems defined with [`#[per_atom]`](crate::per_atom) only run for atoms.
     #[derive(Default, Component)]
-    #[component(on_add = number_atom)]
+    #[component(on_add = number_atom, on_remove = atom_removed)]
     #[require(AtomNumber)]
     pub struct Atom;
 
@@ -124,8 +125,18 @@ cpu! {
             created.0 = number.wrapping_add(1);
             if let Some(mut atom) = world.get_mut::<AtomNumber>(context.entity) {
                 atom.0 = number;
+                if let Some(mut gpu) = world.get_resource_mut::<GpuQueue>() {
+                    gpu.push(Op::Spawn(context.entity, number));
+                }
             }
         });
+    }
+
+    fn atom_removed(mut world: DeferredWorld, context: HookContext) {
+        let number = world.get::<AtomNumber>(context.entity).map_or(0, |n| n.0);
+        if let Some(mut gpu) = world.get_resource_mut::<GpuQueue>() {
+            gpu.push(Op::Despawn(context.entity, number));
+        }
     }
 }
 
@@ -142,7 +153,11 @@ mod tests {
         world.commands().spawn(Atom);
         world.commands().spawn(Atom);
         world.flush();
-        let mut numbers: Vec<_> = world.query::<&AtomNumber>().iter(&world).map(|n| n.0).collect();
+        let mut numbers: Vec<_> = world
+            .query::<&AtomNumber>()
+            .iter(&world)
+            .map(|n| n.0)
+            .collect();
         numbers.sort();
         assert_eq!(numbers, [1, 2, 3, 4, 5]);
     }

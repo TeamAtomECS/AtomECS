@@ -34,29 +34,27 @@ pub mod common {
     atomecs::apply_magnetic_forces_kernel!();
     atomecs::apply_dipole_force_system_kernel!();
     atomecs::calculate_doppler_shift_kernel!();
-    /// The type parameter only chooses lasers, on the CPU.
-    pub mod intensity {
-        use super::*;
-        atomecs::sample_laser_intensities_kernel!(());
-        atomecs::sample_gaussian_laser_intensity_gradient_kernel!(());
-    }
+    // Their type parameter only chooses lasers, which the CPU does.
+    atomecs::sample_laser_intensities_kernel!();
+    atomecs::sample_gaussian_laser_intensity_gradient_kernel!();
+    // Built-in fields know their gradient, so need no step. Each use of a macro needs a module of its own.
     pub mod quadrupole_3d {
         use super::*;
-        atomecs::calculate_field_contributions_kernel!(QuadrupoleField3D, 100);
+        atomecs::calculate_field_contributions_kernel!(QuadrupoleField3D, 0);
     }
     pub mod quadrupole_2d {
         use super::*;
-        atomecs::calculate_field_contributions_kernel!(QuadrupoleField2D, 100);
+        atomecs::calculate_field_contributions_kernel!(QuadrupoleField2D, 0);
     }
     pub mod uniform {
         use super::*;
-        atomecs::calculate_field_contributions_kernel!(UniformMagneticField, 100);
+        atomecs::calculate_field_contributions_kernel!(UniformMagneticField, 0);
     }
 }
 
 /// Makes the kernels of one transition.
 macro_rules! transition {
-    ($name:ident, $t:ty) => {
+    ($name:ident, $t:ident) => {
         pub mod $name {
             use atomecs::atom::*;
             use atomecs::integrator::*;

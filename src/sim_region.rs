@@ -53,6 +53,13 @@ pub struct SimulationVolume {
 ///
 /// For [VolumeType](struct.VolumeType.html)s that are `Exclusive`, the test
 /// result is set to `Reject` if the volume contains the entity.
+/// True if there is a simulation volume of this shape. Lets the GPU backend skip a sync when there is none.
+fn any_volume<T: Volume + Component>(
+    volumes: Query<(), (With<T>, With<SimulationVolume>)>,
+) -> bool {
+    !volumes.is_empty()
+}
+
 fn perform_region_tests<T: Volume + Component>(
     volume_query: Query<(&T, &SimulationVolume, &Position)>,
     mut atom_query: Query<(&mut RegionTest, &Position)>,
@@ -147,12 +154,19 @@ impl Plugin for SimulationRegionPlugin {
                 // The result does not depend on the order in which volumes are tested.
                 .ambiguous_with(SimRegionSet::RegionTestVolume),
         );
-        app.add_systems(Update, 
+        app.add_systems(
+            Update,
             (
                 clear_region_tests.before(SimRegionSet::RegionTestVolume),
-                perform_region_tests::<Sphere>.in_set(SimRegionSet::RegionTestVolume),
-                perform_region_tests::<Cuboid>.in_set(SimRegionSet::RegionTestVolume),
-                perform_region_tests::<Cylinder>.in_set(SimRegionSet::RegionTestVolume),
+                perform_region_tests::<Sphere>
+                    .in_set(SimRegionSet::RegionTestVolume)
+                    .run_if(any_volume::<Sphere>),
+                perform_region_tests::<Cuboid>
+                    .in_set(SimRegionSet::RegionTestVolume)
+                    .run_if(any_volume::<Cuboid>),
+                perform_region_tests::<Cylinder>
+                    .in_set(SimRegionSet::RegionTestVolume)
+                    .run_if(any_volume::<Cylinder>),
                 delete_failed_region_tests
                     .after(SimRegionSet::RegionTestVolume)
                     .in_set(SimulationSet::Cleanup),

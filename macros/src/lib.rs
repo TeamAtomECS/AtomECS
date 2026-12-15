@@ -3,9 +3,11 @@ use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as Tokens};
 use quote::{format_ident, quote};
 use syn::{
-    parse::Parser, parse_macro_input, parse_quote, spanned::Spanned, Error, Expr, Fields, FnArg,
-    GenericArgument, GenericParam, Ident, ItemFn, ItemStruct, LitInt, Member, Pat, PathArguments,
-    Result, Type,
+    parse::{Parse, ParseStream, Parser},
+    parse_macro_input, parse_quote,
+    spanned::Spanned,
+    Error, Expr, Fields, FnArg, GenericArgument, GenericParam, Ident, ItemFn, ItemStruct, LitInt,
+    Member, Pat, PathArguments, Result, Token, Type,
 };
 
 /// Turns a function of one atom into a system that runs it for every atom. See `atomecs::per_atom`.
@@ -231,6 +233,30 @@ struct Arg {
     optional: bool,
 }
 
+/// Whether `tokens` contain the identifier `name`.
+fn mentions(tokens: Tokens, name: &Ident) -> bool {
+    tokens.into_iter().any(|t| match t {
+        proc_macro2::TokenTree::Ident(i) => i == *name,
+        proc_macro2::TokenTree::Group(g) => mentions(g.stream(), name),
+        _ => false,
+    })
+}
+
+/// The type parameters that make a difference to the function, rather than only choosing entities, such as
+/// `FilterT` in `filter = With<FilterT>`. Only these have their own GPU kernels.
+fn relevant(item: &ItemFn) -> Vec<Ident> {
+    let used: Tokens = {
+        let (inputs, block) = (&item.sig.inputs, &item.block);
+        quote!(#inputs #block)
+    };
+    item.sig
+        .generics
+        .type_params()
+        .map(|t| t.ident.clone())
+        .filter(|t| mentions(used.clone(), t))
+        .collect()
+}
+
 /// If `ty` is `Name<T>`, returns `T`.
 fn inside<'a>(ty: &'a Type, name: &str) -> Option<&'a Type> {
     let Type::Path(path) = ty else { return None };
@@ -443,6 +469,8 @@ fn system(attributes: Tokens, mut item: ItemFn) -> Result<Tokens> {
         }
     });
     let source_param = random.then(|| quote!(#source: #lib::RandomSource,));
+    let gpu = hidden("gpu");
+    let gpu_param = quote!(#gpu: ::core::option::Option<#lib::Res<#lib::GpuQueue>>,);
     let resources = with(Role::Resource).map(|a| {
         let (name, ty) = (&a.name, &a.ty);
         quote!(#name: #lib::Res<#ty>,)
@@ -509,13 +537,95 @@ fn system(attributes: Tokens, mut item: ItemFn) -> Result<Tokens> {
             );
         }
     });
+    // ---- What the GPU backend is told instead ----
+    let position = |a: &Arg| {
+        let i =
+            with(Role::Other).position(|o| o.name == a.name).unwrap() + linked.is_some() as usize;
+        syn::Index::from(i)
+    };
+    let describe = args.iter().map(|a| {
+        let (name, ty, write) = (&a.name, &a.ty, a.write);
+        match a.role {
+            Role::Atom => quote!(#lib::Arg::atom::<#ty>(#write)),
+            Role::Linked => quote!(#lib::Arg::linked::<#ty, N>(#write)),
+            Role::Resource => quote!(#lib::Arg::resource::<#ty>(&*#name)),
+            Role::Random => quote!(#lib::Arg::random(#source.seed(), #source.step())),
+            Role::Other => {
+                let at = position(a);
+                match a.optional {
+                    true => quote!(#lib::Arg::other::<::core::option::Option<#ty>>(#others.iter().map(|o| &o.#at))),
+                    false => quote!(#lib::Arg::other::<#ty>(#others.iter().map(|o| o.#at))),
+                }
+            }
+        }
+    });
+    let over = match (linked, with(Role::Other).next()) {
+        (Some(l), _) => {
+            let ty = &l.ty;
+            quote!(::core::option::Option::Some(#lib::Over {
+                group: ::core::any::TypeId::of::<<#ty as #lib::PerOther>::Index>(),
+                positions: #others.iter().map(|o| o.0).collect(),
+                limit: ::core::option::Option::Some(N),
+            }))
+        }
+        (None, Some(o)) => {
+            let ty = &o.ty;
+            quote!(::core::option::Option::Some(#lib::Over {
+                group: ::core::any::TypeId::of::<#ty>(),
+                positions: (0..#others.len()).collect(),
+                limit: ::core::option::Option::None,
+            }))
+        }
+        (None, None) => quote!(::core::option::Option::None),
+    };
+    let relevant = relevant(&item);
+    let name_text = name.to_string();
+    // Which kernel: see `kernel`
+    let kinds = item.sig.generics.params.iter().filter_map(|p| match p {
+        GenericParam::Type(t) if relevant.contains(&t.ident) => {
+            let t = &t.ident;
+            Some(quote!(::std::string::String::from(#lib::short_name::<#t>())))
+        }
+        GenericParam::Const(c) => {
+            let c = &c.ident;
+            Some(quote!(::std::format!("_{}", #c)))
+        }
+        _ => None,
+    });
+    let stream_value = match random {
+        true => quote!(#stream),
+        false => quote!(0),
+    };
+    let record = quote! {
+        if let ::core::option::Option::Some(#gpu) = &#gpu {
+            #gpu.record(#lib::Stage {
+                name: #name_text,
+                types: ::std::vec![#(#kinds),*],
+                args: ::std::vec![#(#describe),*],
+                filter: <#filter as #lib::AtomFilter>::condition(),
+                over: #over,
+                stream: #stream_value,
+                watch: {
+                    let mut watch = ::std::vec::Vec::new();
+                    <#filter as #lib::AtomFilter>::watch(&mut watch);
+                    watch
+                },
+            });
+            return;
+        }
+    };
+    let gpu_bounds = args.iter().filter(|a| a.role != Role::Random).map(|a| {
+        let ty = &a.ty;
+        quote!(#ty: #lib::GpuData,)
+    });
+
     // Mark each component as changed once, rather than for every laser.
     let writes = args
         .iter()
         .filter(|a| a.write && matches!(a.role, Role::Atom | Role::Linked))
         .map(|a| &a.name);
 
-    let kernel = kernel(&name, &item, &args, &generics)?;
+    let kernel = kernel(&name, &item, &args, &generics, &relevant)?;
 
     Ok(quote! {
         #(#attrs)*
@@ -526,12 +636,15 @@ fn system(attributes: Tokens, mut item: ItemFn) -> Result<Tokens> {
             #others_param
             #(#resources)*
             #source_param
+            #gpu_param
             #batches: #lib::Res<#lib::AtomECSBatchStrategy>,
         )
         where
             // `Added` and `Changed` are not allowed.
-            #filter: #lib::ArchetypeFilter,
+            #filter: #lib::AtomFilter,
             #other_filter: #lib::ArchetypeFilter,
+            // Every argument can be sent to the GPU.
+            #(#gpu_bounds)*
             #(#predicates,)*
         {
             #[inline]
@@ -540,6 +653,7 @@ fn system(attributes: Tokens, mut item: ItemFn) -> Result<Tokens> {
 
             #gather
             #stream_of
+            #record
             #atoms
                 .par_iter_mut()
                 .batching_strategy(#batches.0.clone())
@@ -555,10 +669,18 @@ fn system(attributes: Tokens, mut item: ItemFn) -> Result<Tokens> {
 
 /// For GPU kernels: the function over one atom, and a macro that makes a kernel of it.
 ///
-/// `name_kernel!(Types...)` makes a module `name` with the kernel in it, for the given type parameters. Each argument is
-/// its own buffer, holding one value. The GPU backend joins kernels into one, and points each argument at the right
+/// `name_kernel!(Type1, Type2, 100)` makes the kernel `name::Type1::Type2::_100::kernel`, for the given generic
+/// parameters, in order. Types must be names in scope, and constants integers. Type parameters which only choose
+/// entities are left out. Each argument is its own
+/// buffer, holding one value. The GPU backend joins kernels into one, and points each argument at the right
 /// value for the atom; see `atomecs::gpu`.
-fn kernel(name: &Ident, item: &ItemFn, args: &[Arg], generics: &syn::Generics) -> Result<Tokens> {
+fn kernel(
+    name: &Ident,
+    item: &ItemFn,
+    args: &[Arg],
+    generics: &syn::Generics,
+    relevant: &[Ident],
+) -> Result<Tokens> {
     let lib = quote!(::atomecs::per_atom::__kernel);
     let mut item = item.clone();
     item.vis = parse_quote!(pub);
@@ -568,18 +690,39 @@ fn kernel(name: &Ident, item: &ItemFn, args: &[Arg], generics: &syn::Generics) -
     let mut params = vec![];
     let mut defines = vec![];
     let mut generic_args = vec![];
+    // Each type that makes a difference has a module of its own name, so that the GPU backend can find the kernel.
+    let mut modules = vec![];
+    let depth = generics
+        .params
+        .iter()
+        .filter(|p| match p {
+            GenericParam::Type(t) => relevant.contains(&t.ident),
+            GenericParam::Const(_) => true,
+            GenericParam::Lifetime(_) => false,
+        })
+        .count();
     for p in &generics.params {
         match p {
+            GenericParam::Type(t) if relevant.contains(&t.ident) => {
+                let t = &t.ident;
+                params.push(quote!(#dollar #t:ident));
+                // Inside the modules, the name means the module. The type is where the macro was used.
+                let up = std::iter::repeat_n(quote!(super::), depth + 1);
+                defines.push(quote!(type #t = #(#up)* #dollar #t;));
+                modules.push(quote!(#dollar #t));
+                generic_args.push(t);
+            }
+            // Only chooses entities, which the CPU does.
             GenericParam::Type(t) => {
                 let t = &t.ident;
-                params.push(quote!(#dollar #t:ty));
-                defines.push(quote!(type #t = #dollar #t;));
+                defines.push(quote!(type #t = ();));
                 generic_args.push(t);
             }
             GenericParam::Const(c) => {
                 let (n, ty) = (&c.ident, &c.ty);
-                params.push(quote!(#dollar #n:expr));
+                params.push(quote!(#dollar #n:literal));
                 defines.push(quote!(const #n: #ty = #dollar #n;));
+                modules.push(quote!(#dollar #n));
                 generic_args.push(n);
             }
             GenericParam::Lifetime(_) => {}
@@ -615,6 +758,22 @@ fn kernel(name: &Ident, item: &ItemFn, args: &[Arg], generics: &syn::Generics) -
         }
     }
     let make = format_ident!("{name}_kernel");
+    let kernel = quote! {
+        use #lib::spirv_std::{self, spirv};
+        #(#defines)*
+        #[spirv(compute(threads(1)))]
+        pub fn kernel(#(#inputs),*) {
+            #(#load)*
+            #physics::<#(#generic_args),*>(#(#pass),*);
+            #(#store)*
+        }
+    };
+    // `name::Type1::Type2::kernel`
+    let kernel = modules.iter().rev().fold(kernel, |inner, m| {
+        quote! {
+            ::atomecs::per_atom::__kernel::module! { #m; #inner }
+        }
+    });
     Ok(quote! {
         #[cfg(target_arch = "spirv")]
         #[doc(hidden)]
@@ -630,16 +789,37 @@ fn kernel(name: &Ident, item: &ItemFn, args: &[Arg], generics: &syn::Generics) -
                 #[allow(unused_imports, non_camel_case_types, non_upper_case_globals)]
                 pub mod #name {
                     use super::*;
-                    use #lib::spirv_std::{self, spirv};
-                    #(#defines)*
-                    #[spirv(compute(threads(1)))]
-                    pub fn kernel(#(#inputs),*) {
-                        #(#load)*
-                        #physics::<#(#generic_args),*>(#(#pass),*);
-                        #(#store)*
-                    }
+                    #kernel
                 }
             };
         }
     })
+}
+
+/// `module! { Name; items }` is `pub mod Name { use super::*; items }`, and `module! { 100; items }` is the same with the
+/// module called `_100`. Used by kernels.
+#[doc(hidden)]
+#[proc_macro]
+pub fn module(input: TokenStream) -> TokenStream {
+    struct Module(Ident, Tokens);
+    impl Parse for Module {
+        fn parse(input: ParseStream) -> Result<Self> {
+            let name = match input.parse::<syn::Lit>() {
+                Ok(syn::Lit::Int(i)) => format_ident!("_{}", i.base10_digits()),
+                Ok(other) => return Err(Error::new(other.span(), "expected an integer")),
+                Err(_) => input.parse::<Ident>()?,
+            };
+            input.parse::<Token![;]>()?;
+            Ok(Module(name, input.parse()?))
+        }
+    }
+    let Module(name, items) = parse_macro_input!(input as Module);
+    quote! {
+        #[allow(non_snake_case)]
+        pub mod #name {
+            use super::*;
+            #items
+        }
+    }
+    .into()
 }

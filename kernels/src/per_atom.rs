@@ -7,6 +7,7 @@ pub use atomecs_macros::{gpu_component, per_atom};
 #[doc(hidden)]
 pub mod __kernel {
     pub use crate::real::{Always, Pack, Stored};
+    pub use atomecs_macros::module;
     #[cfg(target_arch = "spirv")]
     pub use spirv_std;
 }
@@ -58,10 +59,16 @@ mod host {
     ///
     /// Systems do not write to the values of a laser that no longer exists, or no longer matches. Run this whenever
     /// [others_changed], so that no old values are left behind.
+    ///
+    /// Does nothing with the GPU backend, whose kernels never keep linked values from one step to the next.
     pub fn reset_linked<T: PerOther, const N: usize>(
         mut query: Query<&mut Linked<T, N>>,
         batch_strategy: Res<crate::integrator::AtomECSBatchStrategy>,
+        gpu: Option<Res<crate::record::GpuQueue>>,
     ) {
+        if gpu.is_some() {
+            return;
+        }
         query
             .par_iter_mut()
             .batching_strategy(batch_strategy.0.clone())
@@ -85,8 +92,10 @@ mod host {
     pub mod __macro {
         pub use super::{Linked, OtherIndex, PerOther};
         pub use crate::atom::{Atom, AtomNumber};
+        pub use crate::gpu_data::GpuData;
         pub use crate::integrator::AtomECSBatchStrategy;
         pub use crate::random::{stream, RandomSource};
+        pub use crate::record::{short_name, Arg, AtomFilter, GpuQueue, Over, Stage};
         pub use bevy::ecs::query::ArchetypeFilter;
         pub use bevy::prelude::{Query, Res, With, Without};
 

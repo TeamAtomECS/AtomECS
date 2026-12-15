@@ -38,6 +38,18 @@ hashbrown = { version = "^0.12.1", features = ["rayon"] }
 # Part of the signature of bevy's `ScheduleBuildPass`.
 indexmap = "2"
 rayon = "1.5.0"
+# The GPU backend
+naga = { version = "30", features = ["spv-in", "wgsl-out"], optional = true }
+wgpu = { version = "30", optional = true }
+pollster = { version = "0.4", optional = true }
+
+[features]
+# Runs `#[per_atom]` systems on a GPU, through Vulkan. See `atomecs::gpu`.
+gpu = ["dep:naga", "dep:wgpu", "dep:pollster"]
+
+[[example]]
+name = "gpu_compare"
+required-features = ["gpu"]
 
 [dev-dependencies]
 criterion = "0.6"

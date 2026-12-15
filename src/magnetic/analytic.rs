@@ -27,8 +27,9 @@ use std::marker::PhantomData;
 /// # use bevy::prelude::*;
 /// # use nalgebra::Vector3;
 /// /// A field which increases with the square of distance along x.
-/// #[derive(Component)]
-/// struct Bump(f64);
+/// #[atomecs::gpu_component]
+/// #[derive(Component, Clone, Copy)]
+/// struct Bump(#[gpu(unit = TESLA / (METRE * METRE))] f64);
 /// impl AnalyticField for Bump {
 ///     fn get_field(&self, origin: Vector3<f64>, field_point: Vector3<f64>) -> Vector3<f64> {
 ///         Vector3::new(0.0, 0.0, self.0 * (field_point - origin).x.powi(2))
@@ -52,7 +53,7 @@ struct UserFields;
 
 impl<T, const GRADIENT_STEP_NM: u32> Plugin for AnalyticFieldPlugin<T, GRADIENT_STEP_NM>
 where
-    T: AnalyticField + Component,
+    T: AnalyticField + Component + crate::gpu_data::GpuData,
 {
     fn build(&self, app: &mut App) {
         const {
@@ -81,9 +82,9 @@ pub mod tests {
     use super::*;
     use crate::atom::{Atom, Position};
     use crate::integrator::AtomECSBatchStrategy;
-    use crate::magnetic::MagneticFieldSampler;
     use crate::magnetic::quadrupole::{QuadrupoleField2D, QuadrupoleField3D};
     use crate::magnetic::uniform::UniformMagneticField;
+    use crate::magnetic::MagneticFieldSampler;
     use assert_approx_eq::assert_approx_eq;
     use nalgebra::{Unit, Vector3};
 
@@ -120,7 +121,8 @@ pub mod tests {
     }
 
     /// `B_z = x^3`, so the gradient found with step `h` is too large by exactly `h^2`.
-    #[derive(Component)]
+    #[crate::gpu_component]
+    #[derive(Component, Clone, Copy)]
     struct Cubic;
     impl AnalyticField for Cubic {
         fn get_field(&self, origin: Vector3<f64>, field_point: Vector3<f64>) -> Vector3<f64> {
