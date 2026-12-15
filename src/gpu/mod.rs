@@ -23,7 +23,12 @@
 //! # Choosing a GPU
 //!
 //! The first discrete GPU is used, or else the first GPU of any kind. Set the environment variable `ATOMECS_GPU` to part
-//! of an adapter's name to choose another.
+//! of an adapter's name to choose another, such as `llvmpipe` for a software GPU.
+//!
+//! # Seeing what happens
+//!
+//! [Gpu::syncs] lists where the CPU waits for the GPU, and why, and [Gpu::log] the functions in each kernel. Set
+//! `ATOMECS_GPU_WGSL` to a directory to save each kernel's WGSL there.
 mod join;
 mod sync;
 
@@ -69,7 +74,7 @@ impl Plugin for GpuPlugin {
 
 /// Copies everything that the GPU has changed into Bevy. For use outside systems, such as after `app.update()`.
 pub fn sync(world: &mut World) {
-    sync::sync(world, &[], &[], true);
+    sync::sync(world, &[], &[], true, false);
 }
 
 struct Kernel {
@@ -105,6 +110,10 @@ pub struct Counts {
     pub downloads: usize,
     /// Columns copied from Bevy in full
     pub full_uploads: usize,
+    /// Time the CPU spent waiting for the GPU
+    pub waited: std::time::Duration,
+    /// Time spent sending work to the GPU, including waits
+    pub flushing: std::time::Duration,
 }
 
 /// The GPU, and its copy of the atoms.
@@ -299,9 +308,11 @@ impl Gpu {
     }
 
     fn wait(&mut self) {
+        let t = std::time::Instant::now();
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
+        self.counts.waited += t.elapsed();
         self.in_flight.clear();
     }
 
@@ -341,6 +352,12 @@ impl Gpu {
 
     /// Dispatches everything recorded, in order. `mid_step`: more functions of this step will follow.
     fn flush(&mut self, w: &mut World, mid_step: bool) {
+        let t = std::time::Instant::now();
+        self.flush_inner(w, mid_step);
+        self.counts.flushing += t.elapsed();
+    }
+
+    fn flush_inner(&mut self, w: &mut World, mid_step: bool) {
         let ops = canonical(std::mem::take(
             w.resource_mut::<GpuQueue>().ops.get_mut().unwrap(),
         ));
@@ -456,12 +473,14 @@ impl Gpu {
             while self.in_flight.len() > AHEAD {
                 let i = self.in_flight.pop_front().unwrap();
                 if self.in_flight.len() == AHEAD {
+                    let t = std::time::Instant::now();
                     self.device
                         .poll(wgpu::PollType::Wait {
                             submission_index: Some(i),
                             timeout: None,
                         })
                         .unwrap();
+                    self.counts.waited += t.elapsed();
                 }
             }
         }
@@ -665,6 +684,10 @@ impl Gpu {
                         on_cpu: &self.on_cpu_linked,
                     },
                 );
+                if let Ok(dir) = std::env::var("ATOMECS_GPU_WGSL") {
+                    let path = format!("{dir}/kernel_{}.wgsl", self.counts.joined);
+                    std::fs::write(path, &joined.wgsl).expect("could not write ATOMECS_GPU_WGSL");
+                }
                 let pipe = compute(&self.device, &joined.wgsl);
                 self.counts.joined += 1;
                 self.counts.most_buffers = self.counts.most_buffers.max(joined.bufs.len());

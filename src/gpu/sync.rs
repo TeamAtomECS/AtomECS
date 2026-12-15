@@ -16,10 +16,37 @@ use std::any::TypeId;
 use std::collections::{HashMap, HashSet};
 
 /// Catches up with the GPU, copies to Bevy what it changed of `reads` and `writes` (or everything), and notes that
-/// `writes` will be newer on the CPU.
-pub(super) fn sync(w: &mut World, reads: &[ComponentId], writes: &[ComponentId], everything: bool) {
+/// `writes` will be newer on the CPU. `deferred`: the system has commands, which may change atoms.
+pub(super) fn sync(
+    w: &mut World,
+    reads: &[ComponentId],
+    writes: &[ComponentId],
+    everything: bool,
+    deferred: bool,
+) {
+    let wanted = |id: ComponentId| everything || reads.contains(&id) || writes.contains(&id);
+    // Only functions that use what the system looks at need to run now. Leaving the rest to join later ones makes
+    // fewer, larger kernels, which need not store what they pass to each other. But functions read which components
+    // atoms have, and their values, when they run, so they must run before any commands that change atoms.
+    let pending = {
+        let queue = w.resource::<GpuQueue>();
+        let ops = queue.ops.lock().unwrap();
+        ops.iter().any(|op| match op {
+            crate::record::Op::Stage(s) => {
+                everything
+                    || deferred
+                    || s.args.iter().any(|a| {
+                        a.column
+                            .is_some_and(|c| w.components().get_id(c.cpu).is_some_and(wanted))
+                    })
+            }
+            _ => false,
+        })
+    };
     w.resource_scope(|w, mut g: Mut<Gpu>| {
-        g.flush(w, true);
+        if pending {
+            g.flush(w, true);
+        }
         g.download(w, |id| {
             everything || reads.contains(&id) || writes.contains(&id)
         });
@@ -62,6 +89,8 @@ struct Look {
     writes: HashSet<ComponentId>,
     everything: bool,
     looks: bool,
+    /// Has commands
+    deferred: bool,
 }
 
 impl Known {
@@ -220,7 +249,12 @@ impl ScheduleBuildPass for SyncPass {
             .map(|(key, ..)| {
                 let own = match mine.contains(&key) {
                     true => Look::default(),
-                    false => known.look(graph.systems.get(key).unwrap().access(), atom),
+                    false => {
+                        let system = graph.systems.get(key).unwrap();
+                        let mut look = known.look(system.access(), atom);
+                        look.deferred = system.has_deferred();
+                        look
+                    }
                 };
                 (
                     key,
@@ -252,7 +286,8 @@ impl ScheduleBuildPass for SyncPass {
                 l.writes.iter().copied().collect::<Vec<_>>(),
                 l.everything,
             );
-            move |w: &mut World| sync(w, &r, &x, e)
+            let d = l.deferred;
+            move |w: &mut World| sync(w, &r, &x, e, d)
         };
 
         // A set's conditions are asked once, before its first system. So that a sync can know the answer too, a

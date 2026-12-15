@@ -157,7 +157,10 @@ impl Plugin for SimulationRegionPlugin {
         app.add_systems(
             Update,
             (
-                clear_region_tests.before(SimRegionSet::RegionTestVolume),
+                // Without volumes, nothing is tested, and no atom fails.
+                clear_region_tests
+                    .before(SimRegionSet::RegionTestVolume)
+                    .run_if(any_with_component::<SimulationVolume>),
                 perform_region_tests::<Sphere>
                     .in_set(SimRegionSet::RegionTestVolume)
                     .run_if(any_volume::<Sphere>),
@@ -169,7 +172,8 @@ impl Plugin for SimulationRegionPlugin {
                     .run_if(any_volume::<Cylinder>),
                 delete_failed_region_tests
                     .after(SimRegionSet::RegionTestVolume)
-                    .in_set(SimulationSet::Cleanup),
+                    .in_set(SimulationSet::Cleanup)
+                    .run_if(any_with_component::<SimulationVolume>),
             )
                 // Only positions are needed, so the tests may overlap with the calculation of forces.
                 .after(SimulationSet::Initialise)
@@ -200,6 +204,10 @@ pub mod tests {
                 result: Result::Accept,
             })
             .id();
+        // Tests are only cleared while there is a volume.
+        app.world_mut().spawn(SimulationVolume {
+            volume_type: VolumeType::Inclusive,
+        });
 
         app.add_plugins(SimulationRegionPlugin);
         app.update();

@@ -47,8 +47,16 @@ pollster = { version = "0.4", optional = true }
 # Runs `#[per_atom]` systems on a GPU, through Vulkan. See `atomecs::gpu`.
 gpu = ["dep:naga", "dep:wgpu", "dep:pollster"]
 
+[[test]]
+name = "gpu"
+required-features = ["gpu"]
+
 [[example]]
 name = "gpu_compare"
+required-features = ["gpu"]
+
+[[example]]
+name = "gpu_mot"
 required-features = ["gpu"]
 
 [dev-dependencies]
