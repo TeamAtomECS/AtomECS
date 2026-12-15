@@ -202,6 +202,8 @@ pub struct Joined {
     pub written: Vec<Data>,
     /// Values of each atom that the kernel reads from memory
     pub loaded: Vec<Data>,
+    /// Values of each atom that the kernel writes but does not store, as nothing reads them
+    pub dropped: Vec<Data>,
 }
 
 /// The numbers inside a struct, in order, as paths from a variable of that type.
@@ -230,6 +232,8 @@ pub struct Context<'a> {
     pub mid_step: bool,
     /// Linked values that CPU systems look at, which are always kept
     pub on_cpu: &'a HashSet<Data>,
+    /// Values of atoms that nothing reads after this kernel until they are next cleared. See [register_plan].
+    pub unread: &'a BTreeSet<Data>,
 }
 
 type Functions = HashMap<Handle<naga::Function>, Handle<naga::Function>>;
@@ -545,7 +549,11 @@ impl Library {
                 clear: stages[i].clear,
             })
             .collect();
-        let register_plan::Plan { load, store } = register_plan::plan(&uses);
+        let register_plan::Plan {
+            load,
+            store,
+            dropped,
+        } = register_plan::plan(&uses, cx.unread);
         let mut written: BTreeSet<Data> = store.keys().copied().collect();
         for d in load.union(&written) {
             bind(
@@ -760,6 +768,7 @@ impl Library {
             bufs,
             loaded: load.into_iter().collect(),
             written: written.into_iter().collect(),
+            dropped: dropped.into_iter().collect(),
         }
     }
 }

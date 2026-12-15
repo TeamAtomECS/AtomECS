@@ -136,6 +136,8 @@ pub enum Key {
 pub struct Column {
     /// The Bevy component: `T` or `Linked<T, N>`
     pub cpu: TypeId,
+    /// Its name, for messages
+    pub name: &'static str,
     /// Writes the value of each atom into its slot.
     pub all: fn(&mut World, &mut [u8]),
     /// Writes the values of these atoms one after another. Returns false if none of them has any.
@@ -180,6 +182,7 @@ fn write<T: GpuData>(x: &T, out: &mut [u8]) {
 fn cells<C: GpuData + Component<Mutability = Mutable>>() -> Column {
     Column {
         cpu: TypeId::of::<C>(),
+        name: std::any::type_name::<C>(),
         watch: Watch::of::<C>(),
         all: |w, out| {
             if C::size() > 0 {

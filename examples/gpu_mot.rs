@@ -37,7 +37,11 @@ fn main() {
     builder.add_plugins(LaserCoolingPlugin::<Rubidium87_780D2, BEAMS>::default());
     let mut app = builder.build();
     if gpu {
-        app.add_plugins(atomecs::gpu::GpuPlugin::default());
+        // The photons are printed at the end, outside systems.
+        app.add_plugins(
+            atomecs::gpu::GpuPlugin::default()
+                .read_on_cpu::<TotalPhotonsScattered<Rubidium87_780D2>>(),
+        );
     }
     let world = app.world_mut();
     world.spawn((

@@ -25,6 +25,12 @@
 //! The first discrete GPU is used, or else the first GPU of any kind. Set the environment variable `ATOMECS_GPU` to part
 //! of an adapter's name to choose another, such as `llvmpipe` for a software GPU.
 //!
+//! # Values the GPU does not keep
+//!
+//! A component that is cleared each step ([clear_values](crate::clear::clear_values)) before anything else uses it,
+//! and that no CPU system reads, lives only while the GPU works on a step: it is neither loaded nor stored. [sync]
+//! does not read it back, and warns. To read one outside systems, ask for it with [GpuPlugin::read_on_cpu].
+//!
 //! # Seeing what happens
 //!
 //! [Gpu::syncs] lists where the CPU waits for the GPU, and why, and [Gpu::log] the functions in each kernel. Set
@@ -38,7 +44,7 @@ use bevy::ecs::component::ComponentId;
 use bevy::prelude::*;
 use join::{data, Buf, Context, Data, Joined, Library, HAS_WORDS};
 use std::any::TypeId;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
@@ -52,8 +58,18 @@ pub const KERNELS_INT64: &[u8] = include_bytes!("atomecs_int64.spv");
 pub struct GpuPlugin {
     /// A user's own kernels
     kernels: Vec<Vec<u8>>,
+    /// Components to keep for reading outside systems
+    read_on_cpu: Vec<TypeId>,
 }
 impl GpuPlugin {
+    /// Keeps `T` up to date for reading outside systems, such as after [sync]. Systems that read `T` keep it anyway.
+    ///
+    /// Without this, a component that is cleared each step before it is used, and that no system reads on the CPU,
+    /// is not stored by the GPU: [sync] does not read it back, and warns.
+    pub fn read_on_cpu<T: Component>(mut self) -> Self {
+        self.read_on_cpu.push(TypeId::of::<T>());
+        self
+    }
     /// Adds kernels of your own, as compiled SPIR-V.
     pub fn with_kernels(mut self, spirv: Vec<u8>) -> Self {
         self.kernels.push(spirv);
@@ -63,7 +79,9 @@ impl GpuPlugin {
 impl Plugin for GpuPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(GpuQueue::default());
-        app.insert_resource(Gpu::new(&self.kernels));
+        let mut gpu = Gpu::new(&self.kernels);
+        gpu.read_on_cpu.extend(&self.read_on_cpu);
+        app.insert_resource(gpu);
         app.edit_schedule(Update, |schedule| {
             schedule.add_build_pass(sync::SyncPass::default());
         });
@@ -86,6 +104,8 @@ enum Newer {
     Neither,
     Cpu,
     Gpu,
+    /// No copy is current. The GPU did not store it, as nothing reads it before it is next cleared.
+    Nowhere,
 }
 
 struct Col {
@@ -147,6 +167,14 @@ pub struct Gpu {
     in_flight: VecDeque<wgpu::SubmissionIndex>,
     /// Components that CPU systems look at
     on_cpu: HashSet<ComponentId>,
+    /// A CPU system looks at everything.
+    pub(super) on_cpu_everything: bool,
+    /// Components to keep for reading outside systems
+    read_on_cpu: HashSet<TypeId>,
+    /// Values of atoms used by kernels already dispatched in this step
+    used: HashSet<Data>,
+    /// Values not stored that have been asked for, and warned about
+    warned: HashSet<Data>,
     on_cpu_linked: HashSet<Data>,
     pub counts: Counts,
     /// The functions in each kernel made, in order
@@ -273,6 +301,10 @@ impl Gpu {
             earlier: Default::default(),
             in_flight: Default::default(),
             on_cpu: Default::default(),
+            on_cpu_everything: false,
+            read_on_cpu: Default::default(),
+            used: Default::default(),
+            warned: Default::default(),
             on_cpu_linked: Default::default(),
             counts: Default::default(),
             log: vec![],
@@ -477,6 +509,7 @@ impl Gpu {
         dispatch!();
         self.change(w, &mut changes);
         if !mid_step {
+            self.used.clear();
             for d in std::mem::take(&mut self.earlier) {
                 if !self.on_cpu_linked.contains(&d) {
                     self.columns.get_mut(&d).unwrap().newer = Newer::Neither;
@@ -670,8 +703,26 @@ impl Gpu {
         }
         let mut earlier: Vec<_> = self.earlier.iter().copied().collect();
         earlier.sort();
+        // Values of atoms that nothing reads after this kernel until they are next cleared: the step ends with it, no
+        // earlier kernel of the step used them, and the CPU does not look at them.
+        let mut unread = BTreeSet::new();
+        if !mid_step && !self.on_cpu_everything {
+            for s in stages {
+                for (i, a) in s.args.iter().enumerate() {
+                    let d = data(s, i);
+                    let Some(c) = a.column else { continue };
+                    let on_cpu = self.read_on_cpu.contains(&c.cpu)
+                        || w.components()
+                            .get_id(c.cpu)
+                            .is_some_and(|id| self.on_cpu.contains(&id));
+                    if matches!(d.0, Key::Atom(_)) && !on_cpu && !self.used.contains(&d) {
+                        unread.insert(d);
+                    }
+                }
+            }
+        }
         let key = format!(
-            "{:?} {mid_step} {earlier:?} {:?} {}",
+            "{:?} {mid_step} {earlier:?} {unread:?} {:?} {}",
             stages
                 .iter()
                 .map(|s| (
@@ -695,6 +746,7 @@ impl Gpu {
                         earlier: &self.earlier,
                         mid_step,
                         on_cpu: &self.on_cpu_linked,
+                        unread: &unread,
                     },
                 );
                 if let Ok(dir) = std::env::var("ATOMECS_GPU_WGSL") {
@@ -761,6 +813,16 @@ impl Gpu {
         for (g, r) in runs {
             small.insert(Buf::Runs(g), le(&r));
         }
+        for d in &kernel.joined.loaded {
+            if self.columns[d].newer == Newer::Nowhere {
+                panic!(
+                    "{} is read before it is cleared, but the GPU did not keep it: it was cleared before any other use \
+                     in an earlier step, and nothing read it. A function that reads it before `clear_values` runs \
+                     only on some steps?",
+                    self.columns[d].info.name
+                );
+            }
+        }
         for b in &kernel.joined.bufs {
             if let Buf::Data(d @ (Key::Atom(_) | Key::Linked(_), _)) = b {
                 self.upload(w, *d);
@@ -805,6 +867,16 @@ impl Gpu {
                 self.earlier.insert(*d);
             }
         }
+        for d in &kernel.joined.dropped {
+            self.columns.get_mut(d).unwrap().newer = Newer::Nowhere;
+        }
+        for s in stages {
+            for i in 0..s.args.len() {
+                if matches!(s.args[i].key, Key::Atom(_)) {
+                    self.used.insert(data(s, i));
+                }
+            }
+        }
     }
 
     /// Makes sure that the GPU has the newest values. Columns are uploaded in full the first time, and after a CPU
@@ -847,6 +919,18 @@ impl Gpu {
 
     /// Copies to Bevy whatever the GPU has changed and the CPU is about to look at.
     fn download(&mut self, w: &mut World, want: impl Fn(ComponentId) -> bool) {
+        for (d, c) in &self.columns {
+            if c.newer == Newer::Nowhere
+                && w.components().get_id(c.info.cpu).is_some_and(&want)
+                && self.warned.insert(*d)
+            {
+                warn!(
+                    "{} is not kept by the GPU, as no system reads it, so `sync` does not read it back. If you \
+                     read it outside systems, keep it with `GpuPlugin::read_on_cpu`.",
+                    c.info.name
+                );
+            }
+        }
         let todo: Vec<Data> = self
             .columns
             .iter()
