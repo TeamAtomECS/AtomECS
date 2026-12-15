@@ -5,6 +5,7 @@
 //use crate::output::file::BinaryConversion;
 //use crate::output::file::XYZPosition;
 //use crate::ramp::Lerp;
+use crate::clear::Clearable;
 use bevy::prelude::*;
 use nalgebra::{Vector3};
 
@@ -70,12 +71,13 @@ pub struct InitialVelocity {
 /// Force applied to an entity, with respect to cartesian x,y,z axes.
 ///
 /// SI units (Newtons)
-#[derive(Copy, Clone, Component)]
+///
+/// Cleared at the start of each step, before systems add to it.
+#[derive(Copy, Clone, Component, Clearable)]
 pub struct Force {
     /// force vector in 3D in units of N
     pub force: Vector3<f64>,
 }
-crate::clear_to_default!(Force);
 impl Default for Force {
     fn default() -> Self {
         Force {

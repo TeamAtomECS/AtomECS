@@ -8,9 +8,8 @@
 //! use atomecs::clear::{clear_values, Clearable};
 //! use bevy::prelude::*;
 //!
-//! #[derive(Component, Default)]
+//! #[derive(Component, Default, Clearable)]
 //! struct Heat(f64);
-//! atomecs::clear_to_default!(Heat);
 //!
 //! let mut app = App::new();
 //! app.insert_resource(atomecs::integrator::AtomECSBatchStrategy::default());
@@ -26,21 +25,8 @@ pub trait Clearable {
     fn cleared() -> Self;
 }
 
-/// Implements [Clearable] for types which are cleared to their [Default].
-///
-/// For a generic type, implement [Clearable] by hand.
-#[macro_export]
-macro_rules! clear_to_default {
-    ($($t:ty),+ $(,)?) => {
-        $(
-            impl $crate::clear::Clearable for $t {
-                fn cleared() -> Self {
-                    <$t as ::core::default::Default>::default()
-                }
-            }
-        )+
-    };
-}
+/// Derives [Clearable] for a type cleared to its [Default].
+pub use atomecs_macros::Clearable;
 
 /// Sets every `T` to [Clearable::cleared].
 pub fn clear_values<T: Component<Mutability = Mutable> + Clearable>(
@@ -56,6 +42,29 @@ pub fn clear_values<T: Component<Mutability = Mutable> + Clearable>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::marker::PhantomData;
+
+    #[derive(Component, Default, Clearable, PartialEq, Debug)]
+    struct Total<T: Send + Sync + 'static> {
+        value: f64,
+        marker: PhantomData<T>,
+    }
+
+    #[test]
+    fn test_derive_clearable() {
+        let mut app = App::new();
+        app.insert_resource(AtomECSBatchStrategy::default());
+        app.add_systems(Update, clear_values::<Total<u8>>);
+        let a = app
+            .world_mut()
+            .spawn(Total::<u8> {
+                value: 2.0,
+                marker: PhantomData,
+            })
+            .id();
+        app.update();
+        assert_eq!(app.world().get::<Total<u8>>(a), Some(&Total::default()));
+    }
 
     #[derive(Component, PartialEq, Debug)]
     struct Counter(u32);

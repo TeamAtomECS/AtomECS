@@ -20,6 +20,20 @@ use crate::magnetic::top::rotate_uniform_fields;
 use crate::schedule::{configure_simulation_sets, SimulationSet};
 use std::marker::PhantomData;
 
+/// Derives [Lerp] for a struct, interpolating each field.
+///
+/// ```
+/// use atomecs::ramp::Lerp;
+///
+/// #[derive(Clone, Lerp)]
+/// struct Detuning {
+///     megahertz: f64,
+/// }
+/// let half = Detuning { megahertz: 0.0 }.lerp(&Detuning { megahertz: 4.0 }, 0.5);
+/// assert_eq!(half.megahertz, 2.0);
+/// ```
+pub use atomecs_macros::Lerp;
+
 pub trait Lerp<T> {
     /// Linearly interpolates from self to b by the given amount (in range 0 to 1).
     fn lerp(&self, b: &T, amount: f64) -> Self;

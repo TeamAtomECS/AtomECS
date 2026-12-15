@@ -4,8 +4,8 @@
 //!
 //! See the repository [readme](https://github.com/TeamAtomECS/AtomEC) for more information.
 
-#[macro_use]
-extern crate atomecs_derive;
+// So that derives can name `::atomecs` inside this crate too.
+extern crate self as atomecs;
 
 pub mod atom;
 pub mod atom_sources;
