@@ -917,16 +917,24 @@ impl Gpu {
         v
     }
 
-    /// Copies to Bevy whatever the GPU has changed and the CPU is about to look at.
-    fn download(&mut self, w: &mut World, want: impl Fn(ComponentId) -> bool) {
+    /// Copies to Bevy whatever the GPU has changed and the CPU is about to look at. `everything`: [sync] asks for
+    /// every component, so values the GPU does not keep are skipped with a warning rather than a panic.
+    fn download(&mut self, w: &mut World, want: impl Fn(ComponentId) -> bool, everything: bool) {
         for (d, c) in &self.columns {
-            if c.newer == Newer::Nowhere
-                && w.components().get_id(c.info.cpu).is_some_and(&want)
-                && self.warned.insert(*d)
-            {
+            if c.newer != Newer::Nowhere || !w.components().get_id(c.info.cpu).is_some_and(&want) {
+                continue;
+            }
+            let why = "as it is cleared before any other use, and no system reads it before then";
+            if !everything {
+                panic!(
+                    "{} is wanted on the CPU, but the GPU did not keep it, {why}. This is a bug in atomecs.",
+                    c.info.name
+                );
+            }
+            if self.warned.insert(*d) {
                 warn!(
-                    "{} is not kept by the GPU, as no system reads it, so `sync` does not read it back. If you \
-                     read it outside systems, keep it with `GpuPlugin::read_on_cpu`.",
+                    "{} is not kept by the GPU, {why}, so `sync` does not read it back. If you read it outside \
+                     systems, keep it with `GpuPlugin::read_on_cpu`.",
                     c.info.name
                 );
             }
