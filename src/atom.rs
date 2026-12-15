@@ -75,6 +75,7 @@ pub struct Force {
     /// force vector in 3D in units of N
     pub force: Vector3<f64>,
 }
+crate::clear_to_default!(Force);
 impl Default for Force {
     fn default() -> Self {
         Force {

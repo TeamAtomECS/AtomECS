@@ -6,6 +6,7 @@ use nalgebra::{Matrix3, Vector3};
 use crate::{
     gravity::apply_gravitational_forces,
     initiate::NewlyCreated,
+    clear::clear_values,
     integrator::AtomECSBatchStrategy,
     schedule::{configure_simulation_sets, SimulationSet},
 };
@@ -64,21 +65,8 @@ impl Default for MagneticFieldSampler {
     }
 }
 
-/// System that clears the magnetic field samplers each frame.
-fn clear_magnetic_field_sampler(
-    mut query: Query<&mut MagneticFieldSampler>,
-    batch_strategy: Res<AtomECSBatchStrategy>,
-) {
-    query
-        .par_iter_mut()
-        .batching_strategy(batch_strategy.0.clone())
-        .for_each(|mut sampler| {
-            sampler.magnitude = 0.;
-            sampler.field = Vector3::new(0.0, 0.0, 0.0);
-            sampler.gradient = Vector3::new(0.0, 0.0, 0.0);
-            sampler.jacobian = Matrix3::zeros();
-        });
-}
+// Cleared each step, before the fields add to it.
+crate::clear_to_default!(MagneticFieldSampler);
 
 /// System that calculates the magnitude of the magnetic field.
 ///
@@ -151,7 +139,7 @@ impl Plugin for MagneticsPlugin {
         app.add_systems(Update,
             (
                 top::rotate_uniform_fields.in_set(SimulationSet::Ramp),
-                clear_magnetic_field_sampler
+                clear_values::<MagneticFieldSampler>
                     .in_set(SimulationSet::SampleFields)
                     .before(MagneticSystemsSet::SampleFields),
                 // These all write to the sampler so cannot overlap. Chain them, so that rounding is reproducible.

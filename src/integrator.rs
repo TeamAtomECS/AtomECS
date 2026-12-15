@@ -3,10 +3,10 @@
 use crate::atom::*;
 use crate::constant;
 use crate::initiate::{InitiateSet, NewlyCreated};
+use crate::clear::clear_values;
 use crate::schedule::configure_simulation_sets;
 use bevy::ecs::batching::BatchingStrategy;
 use bevy::prelude::*;
-use nalgebra::Vector3;
 
 /// Tracks the number of the current integration step.
 #[derive(Resource, Default)]
@@ -90,16 +90,6 @@ fn add_old_force_to_new_atoms(
     }
 }
 
-/// Resets force to zero at the start of each simulation step.
-pub(crate) fn clear_force(mut query: Query<&mut Force>, batch_strategy: Res<AtomECSBatchStrategy>) {
-    query
-        .par_iter_mut()
-        .batching_strategy(batch_strategy.0.clone())
-        .for_each(|mut force| {
-            force.force = Vector3::new(0.0, 0.0, 0.0);
-        });
-    }
-
 /// Stores the value of the force calculation from the previous frame.
 #[derive(Component, Default)]
 pub struct OldForce(Force);
@@ -121,7 +111,8 @@ impl Plugin for IntegrationPlugin {
         configure_simulation_sets(app);
         app.add_systems(Update, (
             velocity_verlet_integrate_position.in_set(IntegrationSet::BeginIntegration),
-            clear_force
+            // Force is zero at the start of each step, before systems add to it.
+            clear_values::<Force>
                 .in_set(IntegrationSet::BeginIntegration)
                 .after(velocity_verlet_integrate_position),
             add_old_force_to_new_atoms.in_set(InitiateSet::AttachToNewlyCreated),
@@ -133,6 +124,8 @@ impl Plugin for IntegrationPlugin {
 pub mod tests {
     #[allow(unused_imports)]
     use super::*;
+    #[allow(unused_imports)]
+    use nalgebra::Vector3;
 
     #[test]
     fn test_add_old_force_system() {
