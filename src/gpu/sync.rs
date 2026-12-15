@@ -278,6 +278,7 @@ impl ScheduleBuildPass for SyncPass {
             };
             let mut g = w.resource_mut::<Gpu>();
             g.on_cpu.extend(&l.reads);
+            g.on_cpu_everything |= l.everything;
             g.syncs.push(format!("{what} before {}", short(name)));
         };
         let sync_for = |l: &Look| {
