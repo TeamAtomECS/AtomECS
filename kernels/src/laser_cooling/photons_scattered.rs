@@ -1,11 +1,11 @@
 //! Calculation of scattering events of photons with atoms
 
-use rand;
-use rand_distr::{Distribution, Poisson};
 
-use super::sampler_masks::CoolingLaserSamplerMasks;
-use crate::integrator::{AtomECSBatchStrategy, Timestep};
-use crate::laser_cooling::rate::RateCoefficients;
+use super::CoolingLight;
+use crate::integrator::Timestep;
+use crate::laser::index::LaserIndex;
+use crate::laser_cooling::rate::{RateCoefficient, TotalRateCoefficient};
+use crate::per_atom::{per_atom, Linked, PerOther, Random};
 use crate::laser_cooling::twolevel::TwoLevelPopulation;
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -45,17 +45,13 @@ where
 /// Calcutates the total number of photons scattered in one iteration step
 ///
 /// This can be calculated by: Timestep * TwolevelPopulation * Linewidth
+#[per_atom(filter = With<T>)]
 pub fn calculate_mean_total_photons_scattered<T: TransitionComponent>(
-    mut query: Query<(&TwoLevelPopulation<T>, &mut TotalPhotonsScattered<T>), With<T>>,
-    batch_strategy: Res<AtomECSBatchStrategy>,
     timestep: Res<Timestep>,
+    twolevel: &TwoLevelPopulation<T>,
+    total: &mut TotalPhotonsScattered<T>,
 ) {
-    query
-        .par_iter_mut()
-        .batching_strategy(batch_strategy.0.clone())
-        .for_each(|(twolevel, mut total)| {
-            total.total = timestep.delta * T::gamma() * twolevel.excited;
-        });
+    total.total = timestep.delta * T::gamma() * twolevel.excited;
 }
 
 /// The number of photons scattered by the atom from a single, specific beam
@@ -75,70 +71,41 @@ where
     fn default() -> Self {
         ExpectedPhotonsScattered {
             ///photons scattered by the atom from a specific beam
-            scattered: f64::NAN,
+            scattered: 0.0,
             phantom: PhantomData,
         }
     }
 }
 
-/// The List that holds an `ExpectedPhotonsScattered` for each laser
-#[derive(Deserialize, Serialize, Clone, Component)]
-pub struct ExpectedPhotonsScatteredVector<T, const N: usize>
-where
-    T: TransitionComponent,
-{
-    #[serde(with = "serde_arrays")]
-    pub contents: [ExpectedPhotonsScattered<T>; N],
+impl<T: TransitionComponent> PerOther for ExpectedPhotonsScattered<T> {
+    type Index = LaserIndex;
 }
-
-impl<T, const N: usize> fmt::Display for ExpectedPhotonsScatteredVector<T, N>
-where
-    T: TransitionComponent,
-{
+impl<T: TransitionComponent> fmt::Display for ExpectedPhotonsScattered<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut result = f.write_str("");
-        for aps in &self.contents {
-            result = f.write_fmt(format_args!("{},", aps.scattered));
-        }
-        result
+        self.scattered.fmt(f)
     }
 }
+
+/// Component that holds an [ExpectedPhotonsScattered] for each laser.
+pub type ExpectedPhotonsScatteredVector<T, const N: usize> = Linked<ExpectedPhotonsScattered<T>, N>;
 
 /// Calculates the expected mean number of Photons scattered by each laser in one iteration step
 ///
 /// It is required that the `TotalPhotonsScattered` is already updated since this System divides
 /// them between the CoolingLight entities.
-pub fn calculate_expected_photons_scattered<const N: usize, T: TransitionComponent>(
-    mut query: Query<(
-        &mut ExpectedPhotonsScatteredVector<T, N>,
-        &RateCoefficients<T, N>,
-        &CoolingLaserSamplerMasks<N>,
-        &TotalPhotonsScattered<T>,
-    )>,
-    batch_strategy: Res<AtomECSBatchStrategy>,
+#[per_atom(other_filter = With<CoolingLight>)]
+pub fn calculate_expected_photons_scattered<T: TransitionComponent>(
+    #[linked] rate: &RateCoefficient<T>,
+    total_rate: &TotalRateCoefficient<T>,
+    total: &TotalPhotonsScattered<T>,
+    #[linked] expected: &mut ExpectedPhotonsScattered<T>,
 ) {
-    query
-        .par_iter_mut()
-        .batching_strategy(batch_strategy.0.clone())
-        .for_each(|(mut expected, rates, mask, total)| {
-            let mut sum_rates: f64 = 0.;
-
-            for index in 0..rates.contents.len() {
-                if mask.contents[index].filled {
-                    sum_rates += rates.contents[index].rate;
-                }
-            }
-
-            for index in 0..expected.contents.len() {
-                // There are no photons from empty slots, or to share out if no laser excites the atom.
-                expected.contents[index].scattered =
-                    if mask.contents[index].filled && sum_rates > 0.0 {
-                        rates.contents[index].rate / sum_rates * total.total
-                    } else {
-                        0.0
-                    };
-            }
-        });
+    // There are no photons to share out if no laser excites the atom.
+    expected.scattered = if total_rate.rate > 0.0 {
+        rate.rate / total_rate.rate * total.total
+    } else {
+        0.0
+    };
 }
 
 /// The number of photons actually scattered by the atom from a single, specific beam
@@ -173,16 +140,18 @@ where
     }
 }
 
-/// The ist that holds an `ActualPhotonsScattered` for each CoolingLight entity
-#[derive(Deserialize, Serialize, Clone, Component)]
-pub struct ActualPhotonsScatteredVector<T, const N: usize>
-where
-    T: TransitionComponent,
-{
-    #[serde(with = "serde_arrays")]
-    pub contents: [ActualPhotonsScattered<T>; N],
+impl<T: TransitionComponent> PerOther for ActualPhotonsScattered<T> {
+    type Index = LaserIndex;
 }
-impl<T, const N: usize> ActualPhotonsScatteredVector<T, N>
+impl<T: TransitionComponent> fmt::Display for ActualPhotonsScattered<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.scattered.fmt(f)
+    }
+}
+
+/// Component that holds an [ActualPhotonsScattered] for each laser.
+pub type ActualPhotonsScatteredVector<T, const N: usize> = Linked<ActualPhotonsScattered<T>, N>;
+impl<T, const N: usize> Linked<ActualPhotonsScattered<T>, N>
 where
     T: TransitionComponent,
 {
@@ -195,19 +164,6 @@ where
         sum as u64
     }
 }
-impl<T, const N: usize> fmt::Display for ActualPhotonsScatteredVector<T, N>
-where
-    T: TransitionComponent,
-{
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut result = f.write_str("");
-        for aps in &self.contents {
-            result = f.write_fmt(format_args!("{},", aps.scattered));
-        }
-        result
-    }
-}
-
 /// If this is added as a resource, the number of actual photons will be drawn from a poisson distribution.
 ///
 /// Otherwise, the entries of `ActualPhotonsScatteredVector` will be identical with those of
@@ -221,43 +177,46 @@ pub enum ScatteringFluctuationsOption {
 
 /// Calcutates the actual number of photons scattered by each CoolingLight entity in one iteration step
 /// by drawing from a Poisson Distribution that has `ExpectedPhotonsScattered` as the lambda parameter.
-pub fn calculate_actual_photons_scattered<const N: usize, T: TransitionComponent>(
-    mut query: Query<(
-        &ExpectedPhotonsScatteredVector<T, N>,
-        &mut ActualPhotonsScatteredVector<T, N>,
-    )>,
-    batch_strategy: Res<AtomECSBatchStrategy>,
+#[per_atom(other_filter = With<CoolingLight>)]
+pub fn calculate_actual_photons_scattered<T: TransitionComponent>(
+    random: &mut Random,
     fluctuations: Res<ScatteringFluctuationsOption>,
+    #[linked] expected: &ExpectedPhotonsScattered<T>,
+    #[linked] actual: &mut ActualPhotonsScattered<T>,
 ) {
-    match fluctuations.as_ref() {
-        ScatteringFluctuationsOption::Off => {
-            query
-                .par_iter_mut()
-                .batching_strategy(batch_strategy.0.clone())
-                .for_each(|(expected, mut actual)| {
-                    for index in 0..expected.contents.len() {
-                        actual.contents[index].scattered = expected.contents[index].scattered;
-                    }
-                });
-        }
-        ScatteringFluctuationsOption::On => {
-            query
-                .par_iter_mut()
-                .batching_strategy(batch_strategy.0.clone())
-                .for_each(|(expected, mut actual)| {
-                    for index in 0..expected.contents.len() {
-                        let lambda = expected.contents[index].scattered;
-                        actual.contents[index].scattered = if lambda <= 1.0e-5 || lambda.is_nan() {
-                            0.0
-                        } else {
-                            let poisson = Poisson::new(lambda).unwrap();
+    actual.scattered = match fluctuations {
+        ScatteringFluctuationsOption::Off => expected.scattered,
+        // Skip the random number when even one photon is unlikely.
+        ScatteringFluctuationsOption::On if expected.scattered <= 1.0e-5 => 0.0,
+        ScatteringFluctuationsOption::On => random.poisson(expected.scattered),
+    };
+}
 
-                            poisson.sample(&mut rand::rng())
-                        }
-                    }
-                });
-        }
-    }
+/// The number of photons actually scattered by the atom from all beams. The sum of [ActualPhotonsScattered].
+#[derive(Clone, Copy, Default, Serialize, Component)]
+pub struct TotalActualPhotonsScattered<T>
+where
+    T: TransitionComponent,
+{
+    pub total: f64,
+    phantom: PhantomData<T>,
+}
+
+/// Sets the total to zero, before [add_to_total_actual_photons] adds each laser.
+#[per_atom]
+pub fn clear_total_actual_photons<T: TransitionComponent>(
+    total: &mut TotalActualPhotonsScattered<T>,
+) {
+    total.total = 0.0;
+}
+
+/// Adds the photons of each cooling laser to [TotalActualPhotonsScattered].
+#[per_atom(other_filter = With<CoolingLight>)]
+pub fn add_to_total_actual_photons<T: TransitionComponent>(
+    #[linked] actual: &ActualPhotonsScattered<T>,
+    total: &mut TotalActualPhotonsScattered<T>,
+) {
+    total.total += actual.scattered;
 }
 
 #[cfg(test)]
@@ -265,10 +224,9 @@ pub mod tests {
 
     use super::*;
     use crate::{
-        laser_cooling::{
-            rate::RateCoefficient, sampler_masks::CoolingLaserSamplerMask,
-            transition::AtomicTransition,
-        },
+        atom::Atom,
+        integrator::AtomECSBatchStrategy,
+        laser_cooling::{rate::RateCoefficients, transition::AtomicTransition},
         species::Strontium88_461,
     };
     use assert_approx_eq::assert_approx_eq;
@@ -291,6 +249,7 @@ pub mod tests {
             .world_mut()
             .spawn(TotalPhotonsScattered::<Strontium88_461>::default())
             .insert(Strontium88_461)
+            .insert(Atom)
             .insert(tlp)
             .id();
 
@@ -318,15 +277,28 @@ pub mod tests {
         //We assume 16 beams with equal `RateCoefficient`s for this test
         let mut rc = RateCoefficient::<Strontium88_461>::default();
         rc.rate = 1_000_000.0;
+        let mut total_rate = TotalRateCoefficient::<Strontium88_461>::default();
+        total_rate.rate = LASER_COUNT as f64 * rc.rate;
+        for index in 0..LASER_COUNT {
+            app.world_mut().spawn((
+                CoolingLight {
+                    polarization: 1,
+                    wavelength: 461e-9,
+                },
+                LaserIndex {
+                    index,
+                    initiated: true,
+                },
+            ));
+        }
         let mut tps = TotalPhotonsScattered::<Strontium88_461>::default();
         tps.total = 8.0;
 
         let atom1 = app
             .world_mut()
             .spawn(tps)
-            .insert(CoolingLaserSamplerMasks {
-                contents: [CoolingLaserSamplerMask { filled: true }; LASER_COUNT],
-            })
+            .insert(Atom)
+            .insert(total_rate)
             .insert(RateCoefficients {
                 contents: [rc; LASER_COUNT],
             })

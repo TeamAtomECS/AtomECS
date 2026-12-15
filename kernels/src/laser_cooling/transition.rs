@@ -38,7 +38,7 @@ impl<T: AtomicTransition + Component + Send + Sync + Default + Copy> TransitionC
 /// It is added to new atoms which have the transition, and is enabled by default. An atom scatters no photons
 /// on a disabled transition, and so feels no force from it.
 ///
-/// To record *why* a transition is disabled, add a marker component such as [Dark](super::repump::Dark).
+/// To record *why* a transition is disabled, add a marker component such as `atomecs::laser_cooling::repump::Dark`.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TransitionStatus<T>
 where

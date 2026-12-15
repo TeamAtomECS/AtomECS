@@ -1,11 +1,8 @@
 //! Calculations of the Doppler shift.
-use bevy::prelude::*;
-
+use crate::per_atom::{per_atom, Linked, PerOther};
 use super::CoolingLight;
 use crate::atom::Velocity;
-use crate::integrator::AtomECSBatchStrategy;
 use crate::laser::gaussian::GaussianBeam;
-use crate::laser::cache::LaserCache;
 use crate::laser::index::LaserIndex;
 use serde::Serialize;
 
@@ -24,59 +21,37 @@ impl Default for DopplerShiftSampler {
     }
 }
 
+impl PerOther for DopplerShiftSampler {
+    type Index = LaserIndex;
+}
+
 /// This system calculates the Doppler shift for each atom in each cooling beam.
 ///
 /// The result is stored in `DopplerShiftSamplers`
-pub fn calculate_doppler_shift<const N: usize>(
-    laser_query: Query<(&CoolingLight, &LaserIndex, &GaussianBeam)>,
-    mut atom_query: Query<(&mut DopplerShiftSamplers<N>, &Velocity)>,
-    batch_strategy: Res<AtomECSBatchStrategy>,
+#[per_atom]
+pub fn calculate_doppler_shift(
+    #[other] cooling: &CoolingLight,
+    #[other] gaussian: &GaussianBeam,
+    velocity: &Velocity,
+    #[linked] sampler: &mut DopplerShiftSampler,
 ) {
-    // Set samplers to default values first.
-    atom_query
-        .par_iter_mut()
-        .batching_strategy(batch_strategy.0.clone())
-        .for_each(|(mut samplers, _vel)| {
-            samplers.contents = [DopplerShiftSampler::default(); N];
-        });
-
-    // Enumerate through lasers and calculate for each.
-    //
-    // There are typically only a small number of lasers in a simulation.
-    // For a speedup, cache the required components into thread memory,
-    // so they can be distributed to parallel workers during the atom loop.
-    let Some(lasers) = LaserCache::<_, N>::new(
-        laser_query.iter().map(|(&cooling, &index, &gaussian)| (cooling, index, gaussian)),
-    ) else {
-        return;
-    };
-
-    atom_query
-        .par_iter_mut()
-        .batching_strategy(batch_strategy.0.clone())
-        .for_each(|(mut sampler, vel)| {
-            for (cooling, index, gaussian) in lasers.iter() {
-                sampler.contents[index.index].doppler_shift = vel
-                    .vel
-                    .dot(&(gaussian.direction.normalize() * cooling.wavenumber()));
-            }
-        });
+    sampler.doppler_shift = velocity
+        .vel
+        .dot(&(gaussian.direction.normalize() * cooling.wavenumber()));
 }
 
 /// Component that holds a list of [DopplerShiftSampler]s
 ///
 /// Each list entry corresponds to the detuning with respect to a [CoolingLight] entity
 /// and indexed via their [LaserIndex].
-#[derive(Clone, Copy, Serialize, Component)]
-pub struct DopplerShiftSamplers<const N: usize> {
-    /// List of all `DopplerShiftSampler`s
-    #[serde(with = "serde_arrays")]
-    pub contents: [DopplerShiftSampler; N],
-}
+pub type DopplerShiftSamplers<const N: usize> = Linked<DopplerShiftSampler, N>;
 
 #[cfg(test)]
 pub mod tests {
+    use bevy::prelude::*;
 
+    use crate::atom::Atom;
+    use crate::integrator::AtomECSBatchStrategy;
     use super::*;
     use crate::constant::PI;
     use crate::laser::gaussian;
@@ -114,6 +89,7 @@ pub mod tests {
             .spawn(Velocity {
                 vel: Vector3::new(atom_velocity, 0.0, 0.0),
             })
+            .insert(Atom)
             .insert(DopplerShiftSamplers {
                 contents: [DopplerShiftSampler::default(); 1],
             })

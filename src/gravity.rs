@@ -1,35 +1,8 @@
 //! Implements the force of gravity.
 
-use crate::atom::{Force, Mass};
-use crate::constant;
-use crate::integrator::AtomECSBatchStrategy;
 use crate::schedule::{configure_simulation_sets, SimulationSet};
+pub use atomecs_kernels::gravity::*;
 use bevy::prelude::*;
-use nalgebra::Vector3;
-
-/// A resource that indicates that the simulation should apply the force of gravity.
-#[derive(Resource)]
-#[derive(Default)]
-pub struct GravityConfiguration {
-    pub apply_gravity: bool,
-}
-
-
-pub(crate) fn apply_gravitational_forces(
-    batch_strategy: Res<AtomECSBatchStrategy>,
-    config: Res<GravityConfiguration>,
-    mut query: Query<(&mut Force, &Mass)>,
-) {
-    if config.apply_gravity {
-        query
-            .par_iter_mut()
-            .batching_strategy(batch_strategy.0.clone())
-            .for_each(|(mut force, mass)| {
-                force.force +=
-                    mass.value * constant::AMU * constant::GC * Vector3::new(0., 0., -1.);
-            });
-    }
-}
 
 /// This plugin implements the force of gravity.
 ///
@@ -47,6 +20,9 @@ impl Plugin for GravityPlugin {
 pub mod tests {
 
     use super::*;
+    use crate::atom::{Atom, Force, Mass};
+    use crate::constant;
+    use crate::integrator::AtomECSBatchStrategy;
     use assert_approx_eq::assert_approx_eq;
     extern crate nalgebra;
     use nalgebra::Vector3;
@@ -59,7 +35,7 @@ pub mod tests {
         simulation.insert_resource(AtomECSBatchStrategy::default());
         let atom = simulation
             .world_mut()
-            .spawn(Mass { value: 1.0 })
+            .spawn((Atom, Mass { value: 1.0 }))
             .insert(Force {
                 force: Vector3::new(0.0, 0.0, 0.0),
             })

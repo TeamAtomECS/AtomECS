@@ -277,7 +277,7 @@ name = "atomecs"
 version = "0.8.1"
 dependencies = [
  "assert_approx_eq",
- "atomecs-derive",
+ "atomecs-kernels",
  "bevy",
  "byteorder",
  "criterion",
@@ -303,6 +303,29 @@ checksum = "e4c9b47ee1db80c85b592461fec76d799896e94318ef9797e0f8f8bc77010c02"
 dependencies = [
  "quote",
  "syn 1.0.91",
+]
+
+[[package]]
+name = "atomecs-kernels"
+version = "0.1.0"
+dependencies = [
+ "assert_approx_eq",
+ "atomecs-derive",
+ "atomecs-macros",
+ "bevy",
+ "nalgebra",
+ "rand 0.9.1",
+ "serde",
+ "serde_arrays",
+]
+
+[[package]]
+name = "atomecs-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

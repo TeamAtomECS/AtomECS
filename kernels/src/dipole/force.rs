@@ -1,33 +1,23 @@
-use crate::laser::intensity_gradient::LaserIntensityGradientSamplers;
+use crate::laser::intensity_gradient::LaserIntensityGradientSampler;
+use crate::per_atom::per_atom;
 use bevy::prelude::*;
 extern crate nalgebra;
 use crate::atom::Force;
 use crate::dipole::DipoleLight;
 use crate::dipole::Polarizability;
-use crate::laser::index::LaserIndex;
-use crate::integrator::AtomECSBatchStrategy;
 
 /// Calculates forces exerted onto the atoms by dipole laser beams.
 ///
 /// It uses the `LaserIntensityGradientSamplers` and the properties of the `DipoleLight`
 /// to add the respective amount of force to `Force`
-
-pub fn apply_dipole_force_system<const N: usize>(
-    mut atom_query: Query<(&Polarizability, &LaserIntensityGradientSamplers<N>, &mut Force)>,
-    laser_query: Query<(&DipoleLight, &LaserIndex)>,
-    batch_strategy: Res<AtomECSBatchStrategy>,
+#[per_atom(other_filter = With<DipoleLight>)]
+pub fn apply_dipole_force_system(
+    polarizability: &Polarizability,
+    #[linked] sampler: &LaserIntensityGradientSampler,
+    force: &mut Force,
 ) {
-    atom_query
-        .par_iter_mut()
-        .batching_strategy(batch_strategy.0.clone())
-        .for_each(|(polarizability, sampler, mut force)| {
-            for (_dipole, index) in laser_query.iter(){
-                force.force +=
-                    polarizability.prefactor * sampler.contents[index.index].gradient;
-            }
-        });
+    force.force += polarizability.prefactor * sampler.gradient;
 }
-
 
 #[cfg(test)]
 pub mod tests {
@@ -36,18 +26,16 @@ pub mod tests {
     extern crate bevy;
     use assert_approx_eq::assert_approx_eq;
     use crate::integrator::AtomECSBatchStrategy;
-    use bevy::prelude::*;
     extern crate nalgebra;
     use crate::constant;
     use crate::laser;
     use crate::laser::*;
     use crate::laser::intensity_gradient::sample_gaussian_laser_intensity_gradient;
     use crate::laser::gaussian::GaussianBeam;
-    use crate::laser::DEFAULT_BEAM_LIMIT;
-    use crate::laser::intensity_gradient::LaserIntensityGradientSampler;
     use nalgebra::Vector3;
-    use crate::atom::Force;
-    use crate::atom::Position;
+    use crate::atom::Atom;
+    use crate::laser::index::LaserIndex;
+    use crate::laser::intensity_gradient::LaserIntensityGradientSamplers;
 
     #[test]
     fn test_apply_dipole_force_system() {
@@ -81,6 +69,7 @@ pub mod tests {
                         }; DEFAULT_BEAM_LIMIT],
                     })
                     .insert(transition)
+            .insert(Atom)
                     .id();
 
         test.add_systems(Update, apply_dipole_force_system::<{DEFAULT_BEAM_LIMIT}>);
@@ -132,6 +121,7 @@ pub mod tests {
                 }; crate::laser::DEFAULT_BEAM_LIMIT],
             })
             .insert(transition)
+            .insert(Atom)
             .id();
 
         test.add_systems(Update, apply_dipole_force_system::<{DEFAULT_BEAM_LIMIT}>);
@@ -215,6 +205,7 @@ pub mod tests {
                                 DEFAULT_BEAM_LIMIT],
                         })
                         .insert(transition)
+            .insert(Atom)
                         .id();
 
         test

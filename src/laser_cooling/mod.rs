@@ -1,87 +1,27 @@
 //! A module that implements systems and components for calculating optical scattering forces in AtomECS.
 
 use crate::initiate::NewlyCreated;
-use crate::ramp::Lerp;
+use crate::laser::{index::LaserIndex, LaserPlugin};
+use crate::per_atom::{others_changed, reset_linked};
 use crate::schedule::{configure_simulation_sets, SimulationSet};
-use crate::{constant, laser::LaserPlugin};
+pub use atomecs_kernels::laser_cooling::*;
 use bevy::prelude::*;
-use serde::{Deserialize, Serialize};
 use std::marker::PhantomData;
-use transition::AtomicTransition;
 
-use self::{photons_scattered::ScatteringFluctuationsOption, transition::TransitionComponent};
+use doppler::{DopplerShiftSampler, DopplerShiftSamplers};
+use force::EmissionForceOption;
+use photons_scattered::{
+    ActualPhotonsScattered, ActualPhotonsScatteredVector, ExpectedPhotonsScattered,
+    ExpectedPhotonsScatteredVector, ScatteringFluctuationsOption, TotalActualPhotonsScattered,
+    TotalPhotonsScattered,
+};
+use rate::{RateCoefficient, RateCoefficients, TotalRateCoefficient};
+use sampler::{LaserDetuningSampler, LaserDetuningSamplers};
+use transition::{TransitionComponent, TransitionStatus};
+use twolevel::TwoLevelPopulation;
+use zeeman::ZeemanShiftSampler;
 
-pub mod doppler;
-pub mod force;
-pub mod photons_scattered;
-pub mod rate;
 pub mod repump;
-pub mod sampler;
-mod sampler_masks;
-pub mod transition;
-pub mod twolevel;
-pub mod zeeman;
-
-/// A component representing light properties used for laser cooling.
-///
-/// Holds information about polarization and wavelength
-/// and works as a marker for all laser cooling processes.
-#[derive(Deserialize, Serialize, Clone, Copy, Component)]
-#[component(storage = "SparseSet")]
-pub struct CoolingLight {
-    /// Polarisation of the laser light, 1 for +, -1 for -,
-    ///
-    /// Note that the polarization is defined by the quantization vector (e.g. magnetic field)
-    /// and not (always) in direction of the wavevector. Look at the given examples of 3D-MOT
-    /// simulations to see a working example if unsure.
-    ///
-    /// Currently this is an integer value since every partial polarization can be expressed
-    /// as a superposition of fully polarized beams. It  is possible that this will be
-    /// changed to a non-integer value in the future.
-    pub polarization: i32,
-
-    /// wavelength of the laser light, in SI units of m.
-    pub wavelength: f64,
-}
-impl Lerp<CoolingLight> for CoolingLight {
-    fn lerp(&self, b: &CoolingLight, amount: f64) -> Self {
-        CoolingLight {
-            polarization: self.polarization,
-            wavelength: self.wavelength - (self.wavelength - b.wavelength) * amount,
-        }
-    }
-}
-impl CoolingLight {
-    /// Frequency of the cooling light in units of Hz
-    pub fn frequency(&self) -> f64 {
-        constant::C / self.wavelength
-    }
-
-    /// Wavenumber of the cooling light, in units of 2pi inverse metres.
-    pub fn wavenumber(&self) -> f64 {
-        2.0 * constant::PI / self.wavelength
-    }
-
-    /// Creates a `CoolingLight` component from the desired atomic species.
-    ///
-    /// # Arguments
-    ///
-    /// * `<T>`: The atomic transition to take the base wavelength from.
-    ///
-    /// * `detuning`: Detuning of the laser from transition in units of MHz
-    ///
-    /// * `polarization`: Polarization of the cooling beam.
-    pub fn for_transition<T>(detuning: f64, polarization: i32) -> Self
-    where
-        T: AtomicTransition,
-    {
-        let freq = T::frequency() + detuning * 1.0e6;
-        CoolingLight {
-            wavelength: constant::C / freq,
-            polarization,
-        }
-    }
-}
 
 /// Attaches components required for laser calculations to laser beams with a [CoolingLight] component.
 pub fn attach_components_to_cooling_lasers(
@@ -120,28 +60,20 @@ pub fn attach_components_to_newly_created_atoms<const N: usize, T>(
     for entity in query.iter() {
         commands
             .entity(entity)
-            .insert(doppler::DopplerShiftSamplers {
-                contents: [doppler::DopplerShiftSampler::default(); N],
-            })
-            .insert(sampler::LaserDetuningSamplers::<T, N> {
-                contents: [sampler::LaserDetuningSampler::default(); N],
-            })
-            .insert(rate::RateCoefficients {
-                contents: [rate::RateCoefficient::<T>::default(); N],
-            })
+            .insert((
+                DopplerShiftSamplers::<N>::default(),
+                ZeemanShiftSampler::<T>::default(),
+                LaserDetuningSamplers::<T, N>::default(),
+                RateCoefficients::<T, N>::default(),
+                TotalRateCoefficient::<T>::default(),
+                TwoLevelPopulation::<T>::default(),
+                TotalPhotonsScattered::<T>::default(),
+                ExpectedPhotonsScatteredVector::<T, N>::default(),
+                ActualPhotonsScatteredVector::<T, N>::default(),
+                TotalActualPhotonsScattered::<T>::default(),
+            ))
             // Atoms may be created with the transition already disabled.
-            .insert_if_new(transition::TransitionStatus::<T>::default())
-            .insert(twolevel::TwoLevelPopulation::<T>::default())
-            .insert(photons_scattered::TotalPhotonsScattered::<T>::default())
-            .insert(photons_scattered::ExpectedPhotonsScatteredVector::<T, N> {
-                contents: [photons_scattered::ExpectedPhotonsScattered::default(); N],
-            })
-            .insert(photons_scattered::ActualPhotonsScatteredVector::<T, N> {
-                contents: [photons_scattered::ActualPhotonsScattered::default(); N],
-            })
-            .insert(sampler_masks::CoolingLaserSamplerMasks {
-                contents: [sampler_masks::CoolingLaserSamplerMask::default(); N],
-            });
+            .insert_if_new(TransitionStatus::<T>::default());
     }
 }
 
@@ -156,7 +88,6 @@ pub enum LaserCoolingSystemsSet {
 #[derive(PartialEq, Clone, Hash, Debug, Eq, SystemSet)]
 enum SpeciesSet {
     DopplerShifts,
-    Masks,
     Forces,
 }
 
@@ -187,17 +118,13 @@ where
             (
                 // Each species adds these systems again, and they write the same values every time.
                 SpeciesSet::DopplerShifts.ambiguous_with(SpeciesSet::DopplerShifts),
-                SpeciesSet::Masks.ambiguous_with(SpeciesSet::Masks),
                 // An atom has only one species, so the order in which species add forces is irrelevant.
                 SpeciesSet::Forces.ambiguous_with(SpeciesSet::Forces),
             ),
         );
         app.add_systems(
             Update,
-            (
-                attach_components_to_newly_created_atoms::<N, T>,
-                zeeman::attach_zeeman_shift_samplers_to_newly_created_atoms::<T>,
-            )
+            attach_components_to_newly_created_atoms::<N, T>
                 .in_set(crate::initiate::InitiateSet::AttachToNewlyCreated),
         );
         // Configure cooling lasers in `Initialise`, so they carry `RequiresIntensityCalculation` and
@@ -208,12 +135,12 @@ where
         );
         app.add_systems(Update,
             (
-                sampler_masks::populate_cooling_light_masks::<N>
-                    .in_set(SimulationSet::SampleLasers)
-                    .in_set(SpeciesSet::Masks)
-                    .in_set(LaserCoolingSystemsSet::TwoLevelPopulationRequirements)
-                    .after(crate::laser::LaserSystemsSet::IndexLasers),
-                doppler::calculate_doppler_shift::<N>
+                (
+                    reset_linked::<DopplerShiftSampler, N>
+                        .run_if(others_changed::<LaserIndex, CoolingLight>),
+                    doppler::calculate_doppler_shift::<N>,
+                )
+                    .chain()
                     .in_set(SimulationSet::SampleLasers)
                     .in_set(SpeciesSet::DopplerShifts)
                     .in_set(LaserCoolingSystemsSet::DetuningRequirements)
@@ -223,19 +150,31 @@ where
                     .in_set(LaserCoolingSystemsSet::DetuningRequirements)
                     .after(crate::magnetic::calculate_magnetic_field_magnitude_gradient),
                 (
+                    (
+                        reset_linked::<LaserDetuningSampler<T>, N>,
+                        reset_linked::<RateCoefficient<T>, N>,
+                        reset_linked::<ExpectedPhotonsScattered<T>, N>,
+                        reset_linked::<ActualPhotonsScattered<T>, N>,
+                    )
+                        .run_if(others_changed::<LaserIndex, CoolingLight>),
                     sampler::calculate_laser_detuning::<N, T>,
                     rate::calculate_rate_coefficients::<N, T>
                         .in_set(LaserCoolingSystemsSet::TwoLevelPopulationRequirements),
-                    twolevel::calculate_two_level_population::<N, T>,
+                    rate::clear_total_rate::<T>,
+                    rate::add_to_total_rate::<N, T>,
+                    twolevel::calculate_two_level_population::<T>,
                     photons_scattered::calculate_mean_total_photons_scattered::<T>,
                     photons_scattered::calculate_expected_photons_scattered::<N, T>,
                     photons_scattered::calculate_actual_photons_scattered::<N, T>,
+                    photons_scattered::clear_total_actual_photons::<T>,
+                    photons_scattered::add_to_total_actual_photons::<N, T>,
                 )
                     .chain()
                     .in_set(SimulationSet::Scatter),
                 (
                     force::calculate_absorption_forces::<N, T>,
-                    force::calculate_emission_forces::<N, T>,
+                    force::calculate_emission_forces::<T>
+                        .run_if(resource_exists::<EmissionForceOption>),
                 )
                     .chain()
                     .in_set(SimulationSet::Forces)
@@ -254,13 +193,6 @@ where
                 .in_set(LaserCoolingSystemsSet::Set),
         );
 
-        // Note - not sure yet how this plays with multiple cooling transitions.#
-        //  E.g., Populate cooling masks will run twice if two plugins are added? How to guarantee safety?
-        //  Maybe it is automatically assured because they will have the same labels?
-        //  How generally to ensure the parallel systems all operate in the right order?
-        //  Need to make sure each <T> 'stays in its lane', e.g. only writes values for those lasers.
-        //
-        // Have a base non-generic plugin, which does non-generic components, and add a generic plugin for species-specific systems?
         app.world_mut().init_resource::<ScatteringFluctuationsOption>();
     }
 }
@@ -268,7 +200,7 @@ where
 #[cfg(test)]
 pub mod tests {
 
-    use crate::{laser::index::LaserIndex, species::Rubidium87_780D2};
+    use crate::{laser_cooling::transition::AtomicTransition, species::Rubidium87_780D2};
 
     use super::*;
     use assert_approx_eq::assert_approx_eq;

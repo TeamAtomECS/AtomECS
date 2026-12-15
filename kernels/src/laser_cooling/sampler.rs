@@ -1,13 +1,12 @@
 //! Calculation of the total detuning for specific atoms and CoolingLight entities
 
+use crate::laser_cooling::doppler::DopplerShiftSampler;
+use crate::per_atom::{per_atom, Linked, PerOther};
 use super::transition::TransitionComponent;
 use super::zeeman::ZeemanShiftSampler;
 use super::CoolingLight;
 use crate::constant;
-use crate::integrator::AtomECSBatchStrategy;
-use crate::laser::cache::LaserCache;
 use crate::laser::index::LaserIndex;
-use crate::laser_cooling::doppler::DopplerShiftSamplers;
 use bevy::prelude::*;
 use std::f64;
 use std::marker::PhantomData;
@@ -42,59 +41,34 @@ where
     }
 }
 
-/// Component that holds a vector of `LaserDetuningSampler`
-#[derive(Component)]
-pub struct LaserDetuningSamplers<T, const N: usize>
-where
-    T: TransitionComponent,
-{
-    /// List of `LaserDetuningSampler`s
-    pub contents: [LaserDetuningSampler<T>; N],
+impl<T: TransitionComponent> PerOther for LaserDetuningSampler<T> {
+    type Index = LaserIndex;
 }
 
+/// Component that holds a [LaserDetuningSampler] for each laser.
+pub type LaserDetuningSamplers<T, const N: usize> = Linked<LaserDetuningSampler<T>, N>;
+
 /// Calculates the total laser detuning for each atom with respect to each [CoolingLight].
-pub fn calculate_laser_detuning<const N: usize, T: TransitionComponent>(
-    laser_query: Query<(&LaserIndex, &CoolingLight)>,
-    mut atom_query: Query<
-        (
-            &mut LaserDetuningSamplers<T, N>,
-            &DopplerShiftSamplers<N>,
-            &ZeemanShiftSampler<T>,
-        ),
-        With<T>,
-    >,
-    batch_strategy: Res<AtomECSBatchStrategy>,
+#[per_atom(filter = With<T>)]
+pub fn calculate_laser_detuning<T: TransitionComponent>(
+    #[other] cooling: &CoolingLight,
+    #[linked] doppler: &DopplerShiftSampler,
+    zeeman: &ZeemanShiftSampler<T>,
+    #[linked] detuning: &mut LaserDetuningSampler<T>,
 ) {
-    // There are typically only a small number of lasers in a simulation.
-    // For a speedup, cache the required components into thread memory,
-    // so they can be distributed to parallel workers during the atom loop.
-    let Some(lasers) = LaserCache::<_, N>::new(
-        laser_query.iter().map(|(&index, &cooling)| (index, cooling)),
-    ) else {
-        return;
-    };
+    let without_zeeman = 2.0 * constant::PI * (constant::C / cooling.wavelength - T::frequency())
+        - doppler.doppler_shift;
 
-    atom_query
-        .par_iter_mut()
-        .batching_strategy(batch_strategy.0.clone())
-        .for_each(|(mut detuning_sampler, doppler_samplers, zeeman_sampler)| {
-            for (index, cooling) in lasers.iter() {
-                let without_zeeman =
-                    2.0 * constant::PI * (constant::C / cooling.wavelength - T::frequency())
-                        - doppler_samplers.contents[index.index].doppler_shift;
-
-                detuning_sampler.contents[index.index].detuning_sigma_plus =
-                    without_zeeman - zeeman_sampler.sigma_plus;
-                detuning_sampler.contents[index.index].detuning_sigma_minus =
-                    without_zeeman - zeeman_sampler.sigma_minus;
-                detuning_sampler.contents[index.index].detuning_pi =
-                    without_zeeman - zeeman_sampler.sigma_pi;
-            }
-        });
+    detuning.detuning_sigma_plus = without_zeeman - zeeman.sigma_plus;
+    detuning.detuning_sigma_minus = without_zeeman - zeeman.sigma_minus;
+    detuning.detuning_pi = without_zeeman - zeeman.sigma_pi;
 }
 
 #[cfg(test)]
 pub mod tests {
+    use crate::atom::Atom;
+    use crate::integrator::AtomECSBatchStrategy;
+    use crate::laser_cooling::doppler::DopplerShiftSamplers;
     use super::*;
     use crate::{
         laser_cooling::{doppler::DopplerShiftSampler, transition::AtomicTransition},
@@ -129,6 +103,7 @@ pub mod tests {
                     doppler_shift: 10.0e6, //rad/s
                 }; 1],
             })
+            .insert(Atom)
             .insert(Strontium88_461)
             .insert(zss)
             .insert(LaserDetuningSamplers::<Strontium88_461, 1> {

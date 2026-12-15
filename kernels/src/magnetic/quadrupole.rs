@@ -101,6 +101,7 @@ impl AnalyticField for QuadrupoleField2D {
 #[cfg(test)]
 pub mod tests {
 
+    use crate::atom::Atom;
     use crate::integrator::AtomECSBatchStrategy;
 
     use super::*;
@@ -136,6 +137,7 @@ pub mod tests {
             .spawn(Position {
                 pos: Vector3::new(0.02, 0.01, -0.05),
             })
+            .insert(Atom)
             .insert(MagneticFieldSampler::default())
             .id();
 

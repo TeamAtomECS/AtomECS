@@ -1,9 +1,8 @@
 //! Shift in an atom's transition frequency due to a magnetic field (zeeman effect)
+use crate::per_atom::per_atom;
 use std::marker::PhantomData;
 
 use crate::constant::HBAR;
-use crate::initiate::NewlyCreated;
-use crate::integrator::AtomECSBatchStrategy;
 use crate::magnetic::MagneticFieldSampler;
 use bevy::prelude::*;
 use serde::Serialize;
@@ -41,40 +40,22 @@ where
     }
 }
 
-/// Attaches the [ZeemanShifSampler] component to newly created atoms.
-pub fn attach_zeeman_shift_samplers_to_newly_created_atoms<T>(
-    query: Query<Entity, (With<NewlyCreated>, With<T>)>,
-    mut commands: Commands,
-) where
-    T: TransitionComponent,
-{
-    for entity in query.iter() {
-        commands
-            .entity(entity)
-            .insert(ZeemanShiftSampler::<T>::default());
-    }
-}
-
-/// Calculates the Zeeman shift for each atom in each cooling beam.
-pub fn calculate_zeeman_shift<T>(
-    mut query: Query<(&mut ZeemanShiftSampler<T>, &MagneticFieldSampler), With<T>>,
-    batch_strategy: Res<AtomECSBatchStrategy>,
-) where
-    T: TransitionComponent,
-{
-    query
-        .par_iter_mut()
-        .batching_strategy(batch_strategy.0.clone())
-        .for_each(|(mut zeeman, magnetic_field)| {
-            zeeman.sigma_plus = T::mup() / HBAR * magnetic_field.magnitude;
-            zeeman.sigma_minus = T::mum() / HBAR * magnetic_field.magnitude;
-            zeeman.sigma_pi = T::muz() / HBAR * magnetic_field.magnitude;
-        });
+/// Calculates the Zeeman shift for each atom.
+#[per_atom(filter = With<T>)]
+pub fn calculate_zeeman_shift<T: TransitionComponent>(
+    zeeman: &mut ZeemanShiftSampler<T>,
+    magnetic_field: &MagneticFieldSampler,
+) {
+    zeeman.sigma_plus = T::mup() / HBAR * magnetic_field.magnitude;
+    zeeman.sigma_minus = T::mum() / HBAR * magnetic_field.magnitude;
+    zeeman.sigma_pi = T::muz() / HBAR * magnetic_field.magnitude;
 }
 
 #[cfg(test)]
 pub mod tests {
 
+    use crate::atom::Atom;
+    use crate::integrator::AtomECSBatchStrategy;
     use super::*;
     use crate::{
         constant::HBAR, laser_cooling::transition::AtomicTransition, species::Strontium88_461,
@@ -94,6 +75,7 @@ pub mod tests {
                 gradient: Vector3::new(0.0, 0.0, 0.0),
                 jacobian: Matrix3::zeros(),
             })
+            .insert(Atom)
             .insert(ZeemanShiftSampler::<Strontium88_461>::default())
             .insert(Strontium88_461)
             .id();
@@ -123,20 +105,5 @@ pub mod tests {
             Strontium88_461::muz() / HBAR * 1.0,
             1e-5_f64
         );
-    }
-
-    #[test]
-    fn test_attach_zeeman_sampler_to_newly_created_atoms() {
-        let mut app = App::new();
-        app.insert_resource(AtomECSBatchStrategy::default());
-        let atom = app.world_mut().spawn(NewlyCreated).insert(Strontium88_461).id();
-
-        app.add_systems(Update, attach_zeeman_shift_samplers_to_newly_created_atoms::<Strontium88_461>);
-        app.update();
-
-        assert!(app
-            .world()
-            .entity(atom)
-            .contains::<ZeemanShiftSampler<Strontium88_461>>());
     }
 }

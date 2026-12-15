@@ -209,7 +209,7 @@ impl ScheduleBuildPass for CheckForceSystemsPass {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::atom::{Mass, Position, Velocity};
+    use crate::atom::{Atom, Mass, Position, Velocity};
     use crate::constant::AMU;
     use crate::integrator::{IntegrationPlugin, OldForce, Timestep};
     use crate::atom_sources::{AtomSourcePlugin, VelocityCap};
@@ -362,6 +362,7 @@ mod tests {
         let atom = app
             .world_mut()
             .spawn((
+                Atom,
                 Position::default(),
                 Velocity {
                     vel: Vector3::zeros(),

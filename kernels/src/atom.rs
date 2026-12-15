@@ -1,10 +1,6 @@
 //! Common atom components and systems.
 
-//use crate::initiate::DeflagNewAtomsSystem;
-//use crate::integrator::AddOldForceToNewAtomsSystem;
-//use crate::output::file::BinaryConversion;
-//use crate::output::file::XYZPosition;
-//use crate::ramp::Lerp;
+use bevy::ecs::{lifecycle::HookContext, world::DeferredWorld};
 use bevy::prelude::*;
 use nalgebra::{Vector3};
 
@@ -94,5 +90,50 @@ pub struct Mass {
 
 /// Component that marks an entity as an [atom](struct.Atom.html).
 /// This provides a simple way for systems to get only [atom](struct.Atom.html)s, even though non-atom entities may also share components, eg [position](struct.Position.html).
+///
+/// Systems defined with [`#[per_atom]`](crate::per_atom) only run for atoms.
 #[derive(Default, Component)]
+#[component(on_add = number_atom)]
+#[require(AtomNumber)]
 pub struct Atom;
+
+/// Counts atoms in the order they are created. Assigned when [Atom] is added.
+///
+/// Unlike an [Entity], it is never used again for another atom. Random numbers depend on it.
+#[derive(Default, Component, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct AtomNumber(pub u32);
+
+/// The number of atoms created so far.
+#[derive(Default, Resource)]
+struct AtomsCreated(u32);
+
+fn number_atom(mut world: DeferredWorld, context: HookContext) {
+    // A hook cannot add the resource itself, so use a command. It runs as soon as the atom is complete.
+    world.commands().queue(move |world: &mut World| {
+        let mut created = world.get_resource_or_init::<AtomsCreated>();
+        let number = created.0;
+        created.0 = number.wrapping_add(1);
+        if let Some(mut atom) = world.get_mut::<AtomNumber>(context.entity) {
+            atom.0 = number;
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_atom_numbers() {
+        let mut world = World::new();
+        let one = world.spawn(Atom).id();
+        world.spawn_batch((0..3).map(|_| Atom));
+        world.despawn(one);
+        world.commands().spawn(Atom);
+        world.commands().spawn(Atom);
+        world.flush();
+        let mut numbers: Vec<_> = world.query::<&AtomNumber>().iter(&world).map(|n| n.0).collect();
+        numbers.sort();
+        assert_eq!(numbers, [1, 2, 3, 4, 5]);
+    }
+}
