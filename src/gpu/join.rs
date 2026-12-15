@@ -199,6 +199,8 @@ pub struct Joined {
     pub wgsl: String,
     pub bufs: Vec<Buf>,
     pub written: Vec<Data>,
+    /// Values of each atom that the kernel reads from memory
+    pub loaded: Vec<Data>,
 }
 
 /// The numbers inside a struct, in order, as paths from a variable of that type.
@@ -756,6 +758,7 @@ impl Library {
         Joined {
             wgsl,
             bufs,
+            loaded: load.into_iter().collect(),
             written: written.into_iter().collect(),
         }
     }
