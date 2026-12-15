@@ -195,12 +195,6 @@ where
                     .after(crate::gravity::apply_gravitational_forces)
                     .after(crate::magnetic::force::apply_magnetic_forces)
                     .after(crate::dipole::force::apply_dipole_force_system::<N>),
-                repump::make_atoms_dark::<T>
-                    .run_if(resource_exists::<repump::RepumpLoss>)
-                    .after(SimulationSet::Scatter)
-                    // `Dark` must be inserted before atoms are despawned. Nothing else in this step
-                    // needs it, so avoid a sync point.
-                    .before_ignore_deferred(SimulationSet::Cleanup),
             )
                 .in_set(LaserCoolingSystemsSet::Set),
         );

@@ -1,11 +1,49 @@
 //! Handling of dark states and repumping
 
 use crate::laser_cooling::photons_scattered::TotalPhotonsScattered;
+use crate::schedule::SimulationSet;
 use bevy::prelude::*;
 use rand;
 use rand::Rng;
+use std::marker::PhantomData;
 
 use super::transition::{TransitionComponent, TransitionStatus};
+use super::LaserCoolingSystemsSet;
+
+/// Loses atoms of species `T` into dark states: each photon they scatter may depump them. Add it after the
+/// [LaserCoolingPlugin](super::LaserCoolingPlugin) of `T`.
+///
+/// The chance is kept in the [RepumpLoss] resource, which may be changed during a simulation. It is shared by every
+/// species.
+pub struct RepumpPlugin<T> {
+    depump_chance: f64,
+    marker: PhantomData<T>,
+}
+impl<T> RepumpPlugin<T> {
+    /// `depump_chance`: see [RepumpLoss::depump_chance].
+    pub fn new(depump_chance: f64) -> Self {
+        Self {
+            depump_chance,
+            marker: PhantomData,
+        }
+    }
+}
+impl<T: TransitionComponent> Plugin for RepumpPlugin<T> {
+    fn build(&self, app: &mut App) {
+        app.insert_resource(RepumpLoss {
+            depump_chance: self.depump_chance,
+        });
+        app.add_systems(
+            Update,
+            make_atoms_dark::<T>
+                .in_set(LaserCoolingSystemsSet::Set)
+                .after(SimulationSet::Scatter)
+                // `Dark` must be inserted before atoms are despawned. Nothing else in this step
+                // needs it, so avoid a sync point.
+                .before_ignore_deferred(SimulationSet::Cleanup),
+        );
+    }
+}
 
 /// Marks that a transition of this atom is disabled because the atom has fallen into a dark state.
 ///
@@ -15,10 +53,10 @@ use super::transition::{TransitionComponent, TransitionStatus};
 #[component(storage = "SparseSet")]
 pub struct Dark;
 
-/// Enables the possiblity to loose atoms into dark states
+/// How likely atoms are to be lost into dark states. Inserted by [RepumpPlugin].
 #[derive(Resource)]
 pub struct RepumpLoss {
-    /// Chance in the range [0,1] that an atom is depumped after scattering a photon.
+    /// Chance in the range 0 to 1 that an atom is depumped after scattering a photon.
     pub depump_chance: f64,
 }
 
@@ -32,24 +70,18 @@ impl RepumpLoss {
     }
 }
 
-/// Checks if an atom transitions into a dark state during the current
-/// simulation step if a [RepumpLoss] resource has been added to the simulation.
+/// Checks if an atom transitions into a dark state during the current simulation step.
 ///
 /// The transition is disabled from the next step onwards, and the atom is marked as [Dark].
 pub fn make_atoms_dark<T: TransitionComponent>(
-    repump_opt: Option<Res<RepumpLoss>>,
+    repump: Res<RepumpLoss>,
     mut atom_query: Query<(Entity, &TotalPhotonsScattered<T>, &mut TransitionStatus<T>)>,
     mut commands: Commands,
 ) {
-    match repump_opt {
-        None => (),
-        Some(repump) => {
-            for (ent, num, mut status) in atom_query.iter_mut() {
-                if status.enabled && repump.if_loss(num.total) {
-                    status.enabled = false;
-                    commands.entity(ent).insert(Dark {});
-                }
-            }
+    for (ent, num, mut status) in atom_query.iter_mut() {
+        if status.enabled && repump.if_loss(num.total) {
+            status.enabled = false;
+            commands.entity(ent).insert(Dark {});
         }
     }
 }
@@ -90,6 +122,8 @@ mod tests {
         let mut builder = SimulationBuilder::default();
         builder.add_plugins(LaserPlugin::<N>);
         builder.add_plugins(LaserCoolingPlugin::<Strontium88_461, N>::default());
+        // Never depumps, until a test changes the chance.
+        builder.add_plugins(RepumpPlugin::<Strontium88_461>::new(0.0));
         let mut app = builder.build();
         app.insert_resource(Timestep { delta: 1.0e-6 });
         app.insert_resource(fluctuations);
@@ -148,7 +182,6 @@ mod tests {
             ScatteringFluctuationsOption::Off,
         ] {
             let (mut app, atom) = build_simulation(fluctuations);
-            app.insert_resource(RepumpLoss { depump_chance: 0.0 });
             for _ in 0..5 {
                 app.update();
             }

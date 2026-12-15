@@ -34,16 +34,17 @@ pub enum MagneticSystemsSet {
     SampleFields,
 }
 
+/// The analytic fields of [MagneticsPlugin] know their exact gradients.
+const NO_STEP: u32 = 0;
+
 /// A plugin responsible for calculating magnetic fields.
 ///
 /// See the [crate::magnetic] module for more information. To add your own type of field, see [analytic::AnalyticFieldPlugin].
+/// For fields defined on grids, add [grid::MagneticGridPlugin] too.
 pub struct MagneticsPlugin;
 impl Plugin for MagneticsPlugin {
     fn build(&self, app: &mut App) {
         //add_magnetics_systems_to_dispatch(&mut builder.dispatcher_builder, &[]);
-
-        // These fields know their exact gradients.
-        const NO_STEP: u32 = 0;
 
         configure_simulation_sets(app);
         app.add_systems(Update,
@@ -57,8 +58,6 @@ impl Plugin for MagneticsPlugin {
                     analytic::calculate_field_contributions::<quadrupole::QuadrupoleField3D, NO_STEP>,
                     analytic::calculate_field_contributions::<quadrupole::QuadrupoleField2D, NO_STEP>,
                     analytic::calculate_field_contributions::<uniform::UniformMagneticField, NO_STEP>,
-                    // Lets the GPU backend skip a sync when there are no grids.
-                    grid::sample_magnetic_grids.run_if(any_with_component::<grid::PrecalculatedMagneticFieldGrid>),
                 )
                     .chain()
                     .in_set(MagneticSystemsSet::SampleFields),

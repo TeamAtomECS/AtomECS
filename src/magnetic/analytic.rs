@@ -2,7 +2,10 @@
 //!
 //! To use your own field, implement [AnalyticField] for a component, and add an [AnalyticFieldPlugin] for it.
 
-use super::{grid::sample_magnetic_grids, MagneticSystemsSet, MagneticsPlugin};
+use super::{
+    grid::sample_magnetic_grids, uniform::UniformMagneticField, MagneticSystemsSet,
+    MagneticsPlugin, NO_STEP,
+};
 use crate::schedule::SimulationSet;
 pub use atomecs_kernels::magnetic::analytic::*;
 use bevy::prelude::*;
@@ -72,6 +75,8 @@ where
                 .in_set(UserFields)
                 .in_set(SimulationSet::SampleFields)
                 .in_set(MagneticSystemsSet::SampleFields)
+                // After the fields of MagneticsPlugin and of MagneticGridPlugin, if there are grids.
+                .after(calculate_field_contributions::<UniformMagneticField, NO_STEP>)
                 .after(sample_magnetic_grids),
         );
     }
