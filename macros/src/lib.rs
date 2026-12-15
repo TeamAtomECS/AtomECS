@@ -499,6 +499,11 @@ fn system(attributes: Tokens, mut item: ItemFn) -> Result<Tokens> {
     let source_param = random.then(|| quote!(#source: #lib::RandomSource,));
     let gpu = hidden("gpu");
     let gpu_param = quote!(#gpu: ::core::option::Option<#lib::Res<#lib::GpuQueue>>,);
+    // So that the GPU backend can find clears in a schedule
+    let clear_param = clears.then(|| {
+        let marker = hidden("clears");
+        quote!(#marker: ::core::option::Option<#lib::Res<#lib::Clears>>,)
+    });
     let resources = with(Role::Resource).map(|a| {
         let (name, ty) = (&a.name, &a.ty);
         quote!(#name: #lib::Res<#ty>,)
@@ -672,6 +677,7 @@ fn system(attributes: Tokens, mut item: ItemFn) -> Result<Tokens> {
             #(#resources)*
             #source_param
             #gpu_param
+            #clear_param
             #batches: #lib::Res<#lib::AtomECSBatchStrategy>,
         )
         where

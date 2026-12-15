@@ -7,8 +7,7 @@
 //! Only clears let a load be skipped. A function that merely happens to write a value before reading it is not
 //! enough, as it may write only some of its fields.
 //!
-//! A value that is cleared before anything else uses it, and that nothing reads after this kernel before it is
-//! cleared again, need not be stored either. The caller says which values nothing reads after this kernel.
+//! A value is stored only if something may read it later. The caller says which, from the [GpuGraph](super::GpuGraph).
 use super::join::Data;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -28,13 +27,13 @@ pub(super) struct Plan {
     /// Stored after the last function. Values that a clear set instead of loading are stored only for atoms that the
     /// clear applied to, so the function, by its index, whose condition guards the store.
     pub store: BTreeMap<Data, Option<usize>>,
-    /// Written, but not stored: cleared first, and in `unread`
+    /// Written, but not stored, as nothing reads them later
     pub dropped: BTreeSet<Data>,
 }
 
-/// Plans the values of a kernel whose functions run in this order. `unread`: values that nothing reads after this
-/// kernel, until they are next cleared.
-pub(super) fn plan(functions: &[Uses], unread: &BTreeSet<Data>) -> Plan {
+/// Plans the values of a kernel whose functions run in this order. `keep`: values that something may read after this
+/// kernel.
+pub(super) fn plan(functions: &[Uses], keep: &BTreeSet<Data>) -> Plan {
     let mut plan = Plan::default();
     let mut cleared_by = BTreeMap::new();
     let mut seen = BTreeSet::new();
@@ -48,10 +47,10 @@ pub(super) fn plan(functions: &[Uses], unread: &BTreeSet<Data>) -> Plan {
                 }
             }
             if write {
-                if cleared_by.contains_key(&d) && unread.contains(&d) {
-                    plan.dropped.insert(d);
-                } else {
+                if keep.contains(&d) {
                     plan.store.insert(d, cleared_by.get(&d).copied());
+                } else {
+                    plan.dropped.insert(d);
                 }
             }
         }
@@ -72,7 +71,7 @@ mod tests {
     #[test]
     fn test_load_unless_cleared_first() {
         let (a, b, c) = (value::<u8>(), value::<u16>(), value::<u32>());
-        let plan = plan(&uses(a, b, c), &BTreeSet::new());
+        let plan = plan(&uses(a, b, c), &BTreeSet::from([a, b, c]));
         assert_eq!(plan.load, BTreeSet::from([a, b]));
         assert_eq!(
             plan.store,
@@ -82,12 +81,12 @@ mod tests {
     }
 
     #[test]
-    fn test_store_unless_cleared_first_and_unread() {
+    fn test_store_only_what_is_kept() {
         let (a, b, c) = (value::<u8>(), value::<u16>(), value::<u32>());
-        // `a` is cleared, but after it was used, so it is stored.
-        let plan = plan(&uses(a, b, c), &BTreeSet::from([a, c]));
-        assert_eq!(plan.store, BTreeMap::from([(a, None), (b, None)]));
-        assert_eq!(plan.dropped, BTreeSet::from([c]));
+        let plan = plan(&uses(a, b, c), &BTreeSet::from([b]));
+        assert_eq!(plan.load, BTreeSet::from([a, b]));
+        assert_eq!(plan.store, BTreeMap::from([(b, None)]));
+        assert_eq!(plan.dropped, BTreeSet::from([a, c]));
     }
 
     fn uses(a: Data, b: Data, c: Data) -> [Uses; 4] {

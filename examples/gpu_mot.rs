@@ -142,6 +142,7 @@ fn main() {
         for s in &g.syncs {
             eprintln!("sync: {s}");
         }
+        eprintln!("The step, in order:\n{}", g.graph);
     }
     let world = app.world_mut();
     let mut query = world.query_filtered::<(

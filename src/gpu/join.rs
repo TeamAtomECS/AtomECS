@@ -202,7 +202,7 @@ pub struct Joined {
     pub written: Vec<Data>,
     /// Values of each atom that the kernel reads from memory
     pub loaded: Vec<Data>,
-    /// Values of each atom that the kernel writes but does not store, as nothing reads them
+    /// Values of each atom, linked or not, that the kernel writes but does not store, as nothing reads them later
     pub dropped: Vec<Data>,
 }
 
@@ -228,12 +228,8 @@ pub struct Context<'a> {
     pub bits: &'a HashMap<TypeId, u32>,
     /// Linked values already written in this step, by an earlier kernel
     pub earlier: &'a HashSet<Data>,
-    /// The step is not over, so linked values must be kept for what follows
-    pub mid_step: bool,
-    /// Linked values that CPU systems look at, which are always kept
-    pub on_cpu: &'a HashSet<Data>,
-    /// Values of atoms that nothing reads after this kernel until they are next cleared. See [register_plan].
-    pub unread: &'a BTreeSet<Data>,
+    /// Values of atoms, linked or not, that something may read after this kernel, so are stored
+    pub keep: &'a BTreeSet<Data>,
 }
 
 type Functions = HashMap<Handle<naga::Function>, Handle<naga::Function>>;
@@ -552,8 +548,8 @@ impl Library {
         let register_plan::Plan {
             load,
             store,
-            dropped,
-        } = register_plan::plan(&uses, cx.unread);
+            mut dropped,
+        } = register_plan::plan(&uses, cx.keep);
         let mut written: BTreeSet<Data> = store.keys().copied().collect();
         for d in load.union(&written) {
             bind(
@@ -724,7 +720,7 @@ impl Library {
                     in_array.insert(d);
                     body += &format!("    arr_{0}[j] = {0};\n", name(&d));
                 }
-                if cx.mid_step || cx.on_cpu.contains(&d) {
+                if cx.keep.contains(&d) {
                     bind(
                         Buf::Data(d),
                         format!("buf_{}", name(&d)),
@@ -737,8 +733,10 @@ impl Library {
                         limit.unwrap()
                     );
                 }
-                if cx.mid_step || cx.on_cpu.contains(&d) {
+                if cx.keep.contains(&d) {
                     written.insert(d);
+                } else {
+                    dropped.insert(d);
                 }
                 known.insert(d);
             }
