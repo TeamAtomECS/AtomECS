@@ -1,17 +1,20 @@
 //! Calculation of the forces exerted on the atom by the CoolingLight entities
 
-use crate::integrator::Timestep;
-use crate::laser_cooling::photons_scattered::{ActualPhotonsScattered, TotalActualPhotonsScattered};
-use crate::per_atom::{per_atom, Random};
 use super::transition::TransitionComponent;
 use super::CoolingLight;
-use crate::constant;
-use crate::laser::gaussian::GaussianBeam;
-use bevy::prelude::*;
-use nalgebra::Vector3;
-
 use crate::atom::Force;
-use crate::constant::HBAR;
+use crate::constant::working::{self as constant, HBAR};
+use crate::integrator::Timestep;
+use crate::laser::gaussian::GaussianBeam;
+use crate::laser_cooling::photons_scattered::{ActualPhotonsScattered, TotalActualPhotonsScattered};
+use crate::per_atom::{per_atom, Random};
+#[allow(unused_imports)]
+use crate::real::{self, *, Real, Vector3};
+
+cpu! {
+    use crate::gpu_data::{GpuData, Leaf};
+    use bevy::prelude::*;
+}
 
 /// This sytem calculates the forces from absorbing photons from the CoolingLight entities.
 ///
@@ -35,18 +38,19 @@ pub fn calculate_absorption_forces<T: TransitionComponent>(
 /// A resource that indicates that the simulation should apply random forces
 /// to simulate the random walk fluctuations due to spontaneous
 /// emission.
-#[derive(Clone, Copy, Resource)]
+#[cfg_attr(not(target_arch = "spirv"), derive(Resource))]
+#[derive(Clone, Copy)]
 pub enum EmissionForceOption {
     Off,
     On(EmissionForceConfiguration),
 }
-impl Default for EmissionForceOption {
-    fn default() -> Self {
-        EmissionForceOption::On(EmissionForceConfiguration {
-            explicit_threshold: 5,
-        })
-    }
-}
+
+/// A number of photons: `u64` on the CPU, and `u32` on the GPU, which may lack 64-bit integers.
+#[cfg(not(target_arch = "spirv"))]
+pub type PhotonCount = u64;
+/// A number of photons: `u64` on the CPU, and `u32` on the GPU, which may lack 64-bit integers.
+#[cfg(target_arch = "spirv")]
+pub type PhotonCount = u32;
 
 /// A particular configuration that tells the `ApplyEmissionForceSystem` when to
 /// switch over to averaged mode
@@ -56,7 +60,54 @@ pub struct EmissionForceConfiguration {
     /// exceeds this number, the force vector will be generated
     /// using an averaged random walk formula instead of the explicit addition of
     /// random vectors
-    pub explicit_threshold: u64,
+    pub explicit_threshold: PhotonCount,
+}
+
+cpu! {
+    impl Default for EmissionForceOption {
+        fn default() -> Self {
+            EmissionForceOption::On(EmissionForceConfiguration {
+                explicit_threshold: 5,
+            })
+        }
+    }
+
+    /// Stored as whether it is on, then the threshold.
+    impl GpuData for EmissionForceOption {
+        fn size() -> usize {
+            8
+        }
+        fn put(&self, out: &mut Vec<u8>) {
+            let (on, threshold) = match self {
+                Self::Off => (0, 0),
+                Self::On(c) => (1, c.explicit_threshold.min(u32::MAX as u64) as u32),
+            };
+            on.put(1.0, None, out);
+            threshold.put(1.0, None, out);
+        }
+        fn get(from: &mut &[u8]) -> Self {
+            let (on, threshold) = (u32::get(from, 1.0, None), u32::get(from, 1.0, None));
+            match on {
+                0 => Self::Off,
+                _ => Self::On(EmissionForceConfiguration {
+                    explicit_threshold: threshold as u64,
+                }),
+            }
+        }
+    }
+}
+#[cfg(target_arch = "spirv")]
+impl Stored for EmissionForceOption {
+    type As = [u32; 2];
+    #[inline]
+    fn unpack(s: &[u32; 2]) -> Self {
+        match s[0] {
+            0 => Self::Off,
+            _ => Self::On(EmissionForceConfiguration {
+                explicit_threshold: s[1],
+            }),
+        }
+    }
 }
 
 /// Calculates the force due to spontaneous emission in this simulation step.
@@ -74,19 +125,21 @@ pub fn calculate_emission_forces<T: TransitionComponent>(
     let EmissionForceOption::On(configuration) = option else {
         return;
     };
-    let total = photons.total as u64;
+    let total = photons.total as PhotonCount;
     let omega = 2.0 * constant::PI * T::frequency();
     let force_one_kick = HBAR * omega / constant::C / timestep.delta;
     if total > configuration.explicit_threshold {
         // see HSIUNG, HSIUNG,GORDUS,1960, A Closed General Solution of the Probability Distribution Function for
         //Three-Dimensional Random Walk Processes*
-        let standard_deviation = force_one_kick * (total as f64 / 3.0).sqrt();
+        let standard_deviation = force_one_kick * (total as Real / 3.0).sqrt();
         force.force +=
             standard_deviation * Vector3::new(random.normal(), random.normal(), random.normal());
     } else {
         // explicit random walk implementation
-        for _ in 0..total {
+        let mut kick = 0;
+        while kick < total {
             force.force += force_one_kick * random.direction();
+            kick += 1;
         }
     }
 }

@@ -1,16 +1,20 @@
 //! Integrates trajectories.
 
 use crate::atom::*;
-use crate::constant;
-use crate::per_atom::per_atom;
-use bevy::ecs::batching::BatchingStrategy;
-use bevy::prelude::*;
-use nalgebra::Vector3;
+use crate::constant::working as constant;
+use crate::per_atom::{gpu_component, per_atom};
+#[allow(unused_imports)]
+use crate::real::{self, *, Real, Vector3};
 
-/// Tracks the number of the current integration step.
-#[derive(Resource, Default)]
-pub struct Step {
-    pub n: u64,
+cpu! {
+    use bevy::ecs::batching::BatchingStrategy;
+    use bevy::prelude::*;
+
+    /// Tracks the number of the current integration step.
+    #[derive(Resource, Default)]
+    pub struct Step {
+        pub n: u64,
+    }
 }
 
 /// The timestep used for the integration.
@@ -20,28 +24,33 @@ pub struct Step {
 /// For a typical magneto-optical trap simulation, the timestep should be around 1us.
 /// Decreasing the timestep further will not improve the accuracy, and will require more integration steps
 /// to simulate the same total simulation time.
-#[derive(Resource)]
+#[gpu_component]
+#[derive(Resource, Clone, Copy)]
 pub struct Timestep {
     /// Duration of the simulation timestep, in SI units of seconds.
-    pub delta: f64,
-}
-impl Default for Timestep {
-    fn default() -> Self {
-        Timestep { delta: 1.0e-6 }
-    }
+    #[gpu(unit = SECOND)]
+    pub delta: Real,
 }
 
-#[derive(Resource, Clone)]
-pub struct AtomECSBatchStrategy(pub BatchingStrategy);
-impl Default for AtomECSBatchStrategy {
-    fn default() -> Self {
-        AtomECSBatchStrategy(BatchingStrategy::fixed(1024))
+cpu! {
+    impl Default for Timestep {
+        fn default() -> Self {
+            Timestep { delta: 1.0e-6 }
+        }
     }
-}
 
-/// Counts the integration step that now begins.
-pub fn increment_step(mut step: ResMut<Step>) {
-    step.n += 1;
+    #[derive(Resource, Clone)]
+    pub struct AtomECSBatchStrategy(pub BatchingStrategy);
+    impl Default for AtomECSBatchStrategy {
+        fn default() -> Self {
+            AtomECSBatchStrategy(BatchingStrategy::fixed(1024))
+        }
+    }
+
+    /// Counts the integration step that now begins.
+    pub fn increment_step(mut step: ResMut<Step>) {
+        step.n += 1;
+    }
 }
 
 /// Integrates position using a velocity-verlet integration approach.
@@ -86,5 +95,6 @@ pub fn clear_force(force: &mut Force) {
 }
 
 /// Stores the value of the force calculation from the previous frame.
-#[derive(Component, Default)]
+#[gpu_component]
+#[derive(Component, Default, Clone, Copy)]
 pub struct OldForce(pub Force);

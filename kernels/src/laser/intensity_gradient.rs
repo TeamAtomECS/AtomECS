@@ -2,37 +2,44 @@
 //!
 //! Gradients are currently only calculated for beams marked as [DipoleLight](DipoleLight.struct.html).
 
-use crate::per_atom::{per_atom, Linked, PerOther};
-use bevy::prelude::*;
-
 use crate::atom::Position;
 use crate::laser::frame::Frame;
 use crate::laser::gaussian::{get_gaussian_beam_intensity_gradient, GaussianBeam};
-use crate::laser::index::LaserIndex;
-use nalgebra::Vector3;
+use crate::per_atom::{gpu_component, per_atom};
+#[allow(unused_imports)]
+use crate::real::{self, *, Real, Vector3};
+
+cpu! {
+    use crate::laser::index::LaserIndex;
+    use crate::per_atom::{Linked, PerOther};
+    use bevy::prelude::*;
+}
 
 /// Represents the laser intensity at the position of the atom with respect to a certain laser beam
+#[gpu_component]
 #[derive(Clone, Copy)]
 pub struct LaserIntensityGradientSampler {
-    /// Intensity in SI units of W/m^2
-    pub gradient: Vector3<f64>,
+    /// Intensity gradient in SI units of W/m^3
+    #[gpu(unit = WATT / (METRE * METRE * METRE))]
+    pub gradient: Vector3,
 }
 
-impl Default for LaserIntensityGradientSampler {
-    fn default() -> Self {
-        LaserIntensityGradientSampler {
-            /// Intensity in SI units of W/m^2
-            gradient: Vector3::new(f64::NAN, f64::NAN, f64::NAN),
+cpu! {
+    impl Default for LaserIntensityGradientSampler {
+        fn default() -> Self {
+            LaserIntensityGradientSampler {
+                gradient: Vector3::new(f64::NAN, f64::NAN, f64::NAN),
+            }
         }
     }
-}
 
-impl PerOther for LaserIntensityGradientSampler {
-    type Index = LaserIndex;
-}
+    impl PerOther for LaserIntensityGradientSampler {
+        type Index = LaserIndex;
+    }
 
-/// Component that holds a [LaserIntensityGradientSampler] for each laser.
-pub type LaserIntensityGradientSamplers<const N: usize> = Linked<LaserIntensityGradientSampler, N>;
+    /// Component that holds a [LaserIntensityGradientSampler] for each laser.
+    pub type LaserIntensityGradientSamplers<const N: usize> = Linked<LaserIntensityGradientSampler, N>;
+}
 
 /// Calculates the intensity gradient of each laser beam. The result is stored in the `LaserIntensityGradientSamplers` .
 ///

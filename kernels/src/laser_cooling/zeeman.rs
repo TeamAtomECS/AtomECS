@@ -1,41 +1,48 @@
 //! Shift in an atom's transition frequency due to a magnetic field (zeeman effect)
-use crate::per_atom::per_atom;
-use std::marker::PhantomData;
-
-use crate::constant::HBAR;
-use crate::magnetic::MagneticFieldSampler;
-use bevy::prelude::*;
-use serde::Serialize;
-
 use super::transition::TransitionComponent;
+use crate::constant::working::HBAR;
+use crate::magnetic::MagneticFieldSampler;
+use crate::per_atom::{gpu_component, per_atom};
+#[allow(unused_imports)]
+use crate::real::{self, *, Real, Vector3};
+
+cpu! {
+    use core::marker::PhantomData;
+    use bevy::prelude::*;
+    use serde::Serialize;
+}
 
 /// Represents the (angular) Zeeman shift of the atom depending on the magnetic field it experiences
+#[gpu_component]
 #[derive(Clone, Copy, Serialize, Component)]
 pub struct ZeemanShiftSampler<T>
 where
     T: TransitionComponent,
 {
     /// Zeemanshift for sigma plus transition in rad/s
-    pub sigma_plus: f64,
+    #[gpu(unit = 1.0 / SECOND)]
+    pub sigma_plus: Real,
     /// Zeemanshift for sigma minus transition in rad/s
-    pub sigma_minus: f64,
+    #[gpu(unit = 1.0 / SECOND)]
+    pub sigma_minus: Real,
     /// Zeemanshift for pi transition in rad/s
-    pub sigma_pi: f64,
+    #[gpu(unit = 1.0 / SECOND)]
+    pub sigma_pi: Real,
     phantom: PhantomData<T>,
 }
-impl<T> Default for ZeemanShiftSampler<T>
-where
-    T: TransitionComponent,
-{
-    fn default() -> Self {
-        ZeemanShiftSampler::<T> {
-            /// Zeemanshift for sigma plus transition in rad/s
-            sigma_plus: f64::NAN,
-            /// Zeemanshift for sigma minus transition in rad/s
-            sigma_minus: f64::NAN,
-            /// Zeemanshift for pi transition in rad/s
-            sigma_pi: f64::NAN,
-            phantom: PhantomData,
+
+cpu! {
+    impl<T> Default for ZeemanShiftSampler<T>
+    where
+        T: TransitionComponent,
+    {
+        fn default() -> Self {
+            ZeemanShiftSampler::<T> {
+                sigma_plus: f64::NAN,
+                sigma_minus: f64::NAN,
+                sigma_pi: f64::NAN,
+                phantom: PhantomData,
+            }
         }
     }
 }

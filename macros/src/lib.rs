@@ -1,10 +1,11 @@
-//! The `#[per_atom]` macro of AtomECS. Use it through `atomecs::per_atom`, which explains how.
+//! The `#[per_atom]` and `#[gpu_component]` macros of AtomECS. Use them through `atomecs`, which explains how.
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as Tokens};
 use quote::{format_ident, quote};
 use syn::{
-    parse::Parser, parse_macro_input, parse_quote, spanned::Spanned, Error, FnArg, GenericArgument,
-    GenericParam, Ident, ItemFn, Pat, PathArguments, Result, Type,
+    parse::Parser, parse_macro_input, parse_quote, spanned::Spanned, Error, Expr, Fields, FnArg,
+    GenericArgument, GenericParam, Ident, ItemFn, ItemStruct, LitInt, Member, Pat, PathArguments,
+    Result, Type,
 };
 
 /// Turns a function of one atom into a system that runs it for every atom. See `atomecs::per_atom`.
@@ -14,6 +15,201 @@ pub fn per_atom(args: TokenStream, item: TokenStream) -> TokenStream {
     system(args.into(), item)
         .unwrap_or_else(|e| e.to_compile_error())
         .into()
+}
+
+/// Lets GPU kernels read a struct. It stays as written on the CPU, in SI units and `f64`. See `atomecs::gpu`.
+///
+/// Fields can say `#[gpu(unit = METRE / SECOND)]`, the SI unit of the field, and `#[gpu(fixed = 6)]`, to store a vector
+/// that is added to on every step in fixed point, with 6 bits less for the whole number.
+#[proc_macro_attribute]
+pub fn gpu_component(args: TokenStream, item: TokenStream) -> TokenStream {
+    let item = parse_macro_input!(item as ItemStruct);
+    if !args.is_empty() {
+        let args: Tokens = args.into();
+        return Error::new(args.span(), "expected no arguments")
+            .to_compile_error()
+            .into();
+    }
+    component(item)
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+fn is(ty: &Type, name: &str) -> bool {
+    matches!(ty, Type::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == name))
+}
+
+fn component(mut item: ItemStruct) -> Result<Tokens> {
+    let kernel = quote!(::atomecs::per_atom::__kernel);
+    let host = quote!(::atomecs::gpu_data);
+    let name = item.ident.clone();
+    let (mut put, mut get, mut size) = (vec![], vec![], vec![]);
+    // The struct in kernels: only documentation is kept of its attributes.
+    let mut gpu = item.clone();
+    gpu.attrs.retain(|a| a.path().is_ident("doc"));
+    let mut has_bool = false;
+    for (i, (field, gpu_field)) in item
+        .fields
+        .iter_mut()
+        .zip(gpu.fields.iter_mut())
+        .enumerate()
+    {
+        let (mut unit, mut fixed) = (quote!(1.0), None::<LitInt>);
+        for attr in field.attrs.iter().filter(|a| a.path().is_ident("gpu")) {
+            attr.parse_nested_meta(|meta| {
+                if meta.path.is_ident("unit") {
+                    let e: Expr = meta.value()?.parse()?;
+                    unit = quote!(#e);
+                } else if meta.path.is_ident("fixed") {
+                    fixed = Some(meta.value()?.parse()?);
+                } else {
+                    return Err(meta.error("expected `unit = ...` or `fixed = ...`"));
+                }
+                Ok(())
+            })?;
+        }
+        field.attrs.retain(|a| !a.path().is_ident("gpu"));
+        gpu_field.attrs.retain(|a| a.path().is_ident("doc"));
+        has_bool |= is(&field.ty, "bool");
+        let ty = &field.ty;
+        let member = field
+            .ident
+            .clone()
+            .map(Member::Named)
+            .unwrap_or(Member::Unnamed(i.into()));
+        let bits = match &fixed {
+            Some(b) => quote!(Some(#b)),
+            None => quote!(None),
+        };
+        let unit = quote!({
+            #[allow(unused_imports)]
+            use ::atomecs::real::gpu_unit::*;
+            #unit
+        });
+        put.push(quote!(<#ty as #host::Leaf>::put(&self.#member, #unit, #bits, out);));
+        get.push(quote!(#member: <#ty as #host::Leaf>::get(from, #unit, #bits)));
+        size.push(quote!(<#ty as #host::Leaf>::size(#bits)));
+        if let Some(b) = fixed {
+            gpu_field.ty = parse_quote!(::atomecs::real::Fixed3<#b>);
+        }
+    }
+
+    // Kernels cannot hold empty types such as `PhantomData`. `Rate<T>` only differs from `Rate<U>` so that Bevy can
+    // tell them apart, so in kernels both are names for one struct without the type parameters.
+    let mut alias = quote!();
+    let mut gpu_name = name.clone();
+    if gpu.fields.iter().any(|f| is(&f.ty, "PhantomData")) {
+        let Fields::Named(fields) = &mut gpu.fields else {
+            return Err(Error::new(
+                name.span(),
+                "use named fields with `PhantomData`",
+            ));
+        };
+        fields.named = std::mem::take(&mut fields.named)
+            .into_iter()
+            .filter(|f| !is(&f.ty, "PhantomData"))
+            .collect();
+        let vis = gpu.vis.clone();
+        let types: Vec<_> = gpu
+            .generics
+            .type_params()
+            .map(|t| t.ident.clone())
+            .collect();
+        gpu_name = format_ident!("{name}Fields");
+        gpu.ident = gpu_name.clone();
+        gpu.generics = Default::default();
+        alias = quote! {
+            #[cfg(target_arch = "spirv")]
+            #vis type #name<#(#types),*> = <(#(#types,)*) as #kernel::Always<#gpu_name>>::Is;
+        };
+    }
+
+    // Nor can they store `bool`, so such a struct is stored with `u32` instead.
+    let stored = if has_bool {
+        let stored_name = format_ident!("{name}Stored");
+        let (mut fields, mut pack, mut unpack) = (vec![], vec![], vec![]);
+        for (i, f) in gpu.fields.iter().enumerate() {
+            let member = f
+                .ident
+                .clone()
+                .map(Member::Named)
+                .unwrap_or(Member::Unnamed(i.into()));
+            let at = format_ident!("f{i}");
+            if is(&f.ty, "bool") {
+                fields.push(quote!(#at: u32));
+                pack.push(quote!(#at: self.#member as u32));
+                unpack.push(quote!(#member: s.#at != 0));
+            } else {
+                let ty = &f.ty;
+                fields.push(quote!(#at: #ty));
+                pack.push(quote!(#at: self.#member));
+                unpack.push(quote!(#member: s.#at));
+            }
+        }
+        quote! {
+            #[cfg(target_arch = "spirv")]
+            #[doc(hidden)]
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            pub struct #stored_name { #(#fields),* }
+            #[cfg(target_arch = "spirv")]
+            impl #kernel::Stored for #gpu_name {
+                type As = #stored_name;
+                #[inline]
+                fn unpack(s: &Self::As) -> Self {
+                    #gpu_name { #(#unpack),* }
+                }
+            }
+            #[cfg(target_arch = "spirv")]
+            impl #kernel::Pack for #gpu_name {
+                #[inline]
+                fn pack(&self) -> Self::As {
+                    #stored_name { #(#pack),* }
+                }
+            }
+        }
+    } else {
+        quote! {
+            #[cfg(target_arch = "spirv")]
+            impl #kernel::Stored for #gpu_name {
+                type As = Self;
+                #[inline]
+                fn unpack(s: &Self) -> Self {
+                    *s
+                }
+            }
+            #[cfg(target_arch = "spirv")]
+            impl #kernel::Pack for #gpu_name {
+                #[inline]
+                fn pack(&self) -> Self {
+                    *self
+                }
+            }
+        }
+    };
+    let (impl_generics, type_generics, where_clause) = item.generics.split_for_impl();
+    Ok(quote! {
+        #[cfg(not(target_arch = "spirv"))]
+        #item
+        #[cfg(target_arch = "spirv")]
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        #gpu
+        #alias
+        #stored
+        #[cfg(not(target_arch = "spirv"))]
+        impl #impl_generics #host::GpuData for #name #type_generics #where_clause {
+            fn size() -> usize {
+                0 #(+ #size)*
+            }
+            fn put(&self, out: &mut ::std::vec::Vec<u8>) {
+                #(#put)*
+            }
+            fn get(from: &mut &[u8]) -> Self {
+                #name { #(#get),* }
+            }
+        }
+    })
 }
 
 /// What an argument of the function belongs to.
@@ -90,14 +286,29 @@ fn argument(arg: &mut FnArg) -> Result<Arg> {
         });
     }
 
-    let optional = inside(&arg.ty, "Option");
-    if optional.is_some() && role != Role::Other {
-        return Err(Error::new(
-            arg.ty.span(),
-            "only `#[other]` arguments can be optional. Use `filter` to choose atoms",
-        ));
+    if let Some(ty) = inside(&arg.ty, "Option").cloned() {
+        if role != Role::Other {
+            return Err(Error::new(
+                arg.ty.span(),
+                "only `#[other]` arguments can be optional. Use `filter` to choose atoms",
+            ));
+        }
+        // GPUs have no null pointers, so there is no `Option<&T>` in kernels.
+        if matches!(ty, Type::Reference(_)) {
+            return Err(Error::new(
+                arg.ty.span(),
+                "take an optional `#[other]` argument by value, as `Option<T>`, as GPU kernels cannot hold `Option<&T>`",
+            ));
+        }
+        return Ok(Arg {
+            role,
+            name,
+            ty,
+            write: false,
+            optional: true,
+        });
     }
-    let Type::Reference(reference) = optional.unwrap_or(&arg.ty) else {
+    let Type::Reference(reference) = &*arg.ty else {
         return Err(Error::new(
             arg.ty.span(),
             "expected `&Component`, `&mut Component`, `Res<Resource>` or `&mut Random`",
@@ -125,7 +336,7 @@ fn argument(arg: &mut FnArg) -> Result<Arg> {
         name,
         ty,
         write,
-        optional: optional.is_some(),
+        optional: false,
     })
 }
 
@@ -261,12 +472,17 @@ fn system(attributes: Tokens, mut item: ItemFn) -> Result<Tokens> {
     }
     let call = quote!(#physics::<#(#generic_args),*>(#(#call),*););
     let gather = looped.then(|| {
-        let item = match linked {
-            Some(_) => {
-                let names = &other_names[1..];
-                quote!((#lib::index_below::<_, N>(#index), #(#names,)*))
+        // Optional values are copied, as the function takes them by value.
+        let values = with(Role::Other).map(|a| {
+            let name = &a.name;
+            match a.optional {
+                true => quote!(#name.copied()),
+                false => quote!(#name),
             }
-            None => quote!((#(#other_names,)*)),
+        });
+        let item = match linked {
+            Some(_) => quote!((#lib::index_below::<_, N>(#index), #(#values,)*)),
+            None => quote!((#(#values,)*)),
         };
         // Going through the query for every atom would be slow.
         quote! {
@@ -299,8 +515,11 @@ fn system(attributes: Tokens, mut item: ItemFn) -> Result<Tokens> {
         .filter(|a| a.write && matches!(a.role, Role::Atom | Role::Linked))
         .map(|a| &a.name);
 
+    let kernel = kernel(&name, &item, &args, &generics)?;
+
     Ok(quote! {
         #(#attrs)*
+        #[cfg(not(target_arch = "spirv"))]
         #[allow(clippy::too_many_arguments, clippy::type_complexity)]
         #vis fn #name<#n #params>(
             mut #atoms: #lib::Query<(#(#items,)*), (#lib::With<#lib::Atom>, #filter)>,
@@ -328,6 +547,99 @@ fn system(attributes: Tokens, mut item: ItemFn) -> Result<Tokens> {
                     #(let #writes = &mut *#writes;)*
                     #call
                 });
+        }
+
+        #kernel
+    })
+}
+
+/// For GPU kernels: the function over one atom, and a macro that makes a kernel of it.
+///
+/// `name_kernel!(Types...)` makes a module `name` with the kernel in it, for the given type parameters. Each argument is
+/// its own buffer, holding one value. The GPU backend joins kernels into one, and points each argument at the right
+/// value for the atom; see `atomecs::gpu`.
+fn kernel(name: &Ident, item: &ItemFn, args: &[Arg], generics: &syn::Generics) -> Result<Tokens> {
+    let lib = quote!(::atomecs::per_atom::__kernel);
+    let mut item = item.clone();
+    item.vis = parse_quote!(pub);
+    let physics = &item.sig.ident;
+
+    let dollar = proc_macro2::Punct::new('$', proc_macro2::Spacing::Alone);
+    let mut params = vec![];
+    let mut defines = vec![];
+    let mut generic_args = vec![];
+    for p in &generics.params {
+        match p {
+            GenericParam::Type(t) => {
+                let t = &t.ident;
+                params.push(quote!(#dollar #t:ty));
+                defines.push(quote!(type #t = #dollar #t;));
+                generic_args.push(t);
+            }
+            GenericParam::Const(c) => {
+                let (n, ty) = (&c.ident, &c.ty);
+                params.push(quote!(#dollar #n:expr));
+                defines.push(quote!(const #n: #ty = #dollar #n;));
+                generic_args.push(n);
+            }
+            GenericParam::Lifetime(_) => {}
+        }
+    }
+
+    let mut inputs = vec![];
+    let mut load = vec![];
+    let mut pass = vec![];
+    let mut store = vec![];
+    for (i, a) in args.iter().enumerate() {
+        let (n, ty) = (&a.name, &a.ty);
+        let binding = LitInt::new(&i.to_string(), Span::call_site());
+        let value = format_ident!("__value_{n}");
+        let stored = match a.optional {
+            true => quote!(::core::option::Option<#ty>),
+            false => quote!(#ty),
+        };
+        let written = a.write && a.role != Role::Random;
+        let m = written.then(|| quote!(mut));
+        inputs.push(quote! {
+            #[spirv(storage_buffer, descriptor_set = 0, binding = #binding)] #n: &#m <#stored as #lib::Stored>::As
+        });
+        let m = a.write.then(|| quote!(mut));
+        load.push(quote!(let #m #value = <#stored as #lib::Stored>::unpack(#n);));
+        pass.push(match (a.write, a.optional) {
+            (true, _) => quote!(&mut #value),
+            (false, true) => quote!(#value),
+            (false, false) => quote!(&#value),
+        });
+        if written {
+            store.push(quote!(*#n = #lib::Pack::pack(&#value);));
+        }
+    }
+    let make = format_ident!("{name}_kernel");
+    Ok(quote! {
+        #[cfg(target_arch = "spirv")]
+        #[doc(hidden)]
+        #[inline]
+        #[allow(clippy::too_many_arguments)]
+        #item
+
+        #[cfg(target_arch = "spirv")]
+        #[doc(hidden)]
+        #[macro_export]
+        macro_rules! #make {
+            (#(#params),*) => {
+                #[allow(unused_imports, non_camel_case_types, non_upper_case_globals)]
+                pub mod #name {
+                    use super::*;
+                    use #lib::spirv_std::{self, spirv};
+                    #(#defines)*
+                    #[spirv(compute(threads(1)))]
+                    pub fn kernel(#(#inputs),*) {
+                        #(#load)*
+                        #physics::<#(#generic_args),*>(#(#pass),*);
+                        #(#store)*
+                    }
+                }
+            };
         }
     })
 }

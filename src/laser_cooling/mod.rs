@@ -157,6 +157,7 @@ where
                         reset_linked::<ActualPhotonsScattered<T>, N>,
                     )
                         .run_if(others_changed::<LaserIndex, CoolingLight>),
+                    sampler::calculate_laser_detunings::<T>,
                     sampler::calculate_laser_detuning::<N, T>,
                     rate::calculate_rate_coefficients::<N, T>
                         .in_set(LaserCoolingSystemsSet::TwoLevelPopulationRequirements),
@@ -194,6 +195,8 @@ where
         );
 
         app.world_mut().init_resource::<ScatteringFluctuationsOption>();
+        // Each cooling laser has a detuning from each transition.
+        app.register_required_components::<CoolingLight, sampler::LaserDetuning<T>>();
     }
 }
 

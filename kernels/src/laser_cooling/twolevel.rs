@@ -1,63 +1,65 @@
 //! Calculation of the steady-state twolevel populations
 
-
 use super::rate::TotalRateCoefficient;
-use crate::per_atom::per_atom;
-use bevy::prelude::*;
-use serde::{Deserialize, Serialize};
-use std::{fmt, marker::PhantomData};
-
 use super::transition::TransitionComponent;
+use crate::per_atom::{gpu_component, per_atom};
+#[allow(unused_imports)]
+use crate::real::{self, *, Real, Vector3};
+
+cpu! {
+    use core::marker::PhantomData;
+    use bevy::prelude::*;
+    use serde::{Deserialize, Serialize};
+    use std::fmt;
+}
 
 /// Represents the steady-state population density of the excited state and ground state for a given atomic transition.
-#[derive(Deserialize, Serialize, Clone, Component)]
+#[gpu_component]
+#[derive(Deserialize, Serialize, Clone, Copy, Component)]
 pub struct TwoLevelPopulation<T>
 where
     T: TransitionComponent,
 {
-    /// steady-state population density of the ground state, a LASER_COUNT
-    ///  in [0,1]
-    pub ground: f64,
-    /// steady-state population density of the excited state, a LASER_COUNT
-    ///  in [0,1]
-    pub excited: f64,
+    /// steady-state population density of the ground state, in \[0,1\]
+    pub ground: Real,
+    /// steady-state population density of the excited state, in \[0,1\]
+    pub excited: Real,
     marker: PhantomData<T>,
 }
-impl<T> fmt::Display for TwoLevelPopulation<T>
-where
-    T: TransitionComponent,
-{
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "g:{},e:{}", self.ground, self.excited)
-    }
-}
-impl<T> Default for TwoLevelPopulation<T>
-where
-    T: TransitionComponent,
-{
-    fn default() -> Self {
-        TwoLevelPopulation {
-            /// steady-state population density of the ground state, a LASER_COUNT
-            ///  in [0,1]
-            ground: f64::NAN,
-            /// steady-state population density of the excited state, a LASER_COUNT
-            ///  in [0,1]
-            excited: f64::NAN,
-            marker: PhantomData,
+
+cpu! {
+    impl<T> fmt::Display for TwoLevelPopulation<T>
+    where
+        T: TransitionComponent,
+    {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "g:{},e:{}", self.ground, self.excited)
         }
     }
-}
-impl<T> TwoLevelPopulation<T>
-where
-    T: TransitionComponent,
-{
-    /// Calculate the ground state population from excited state population
-    pub fn calculate_ground_state(&mut self) {
-        self.ground = 1. - self.excited;
+    impl<T> Default for TwoLevelPopulation<T>
+    where
+        T: TransitionComponent,
+    {
+        fn default() -> Self {
+            TwoLevelPopulation {
+                ground: f64::NAN,
+                excited: f64::NAN,
+                marker: PhantomData,
+            }
+        }
     }
-    /// Calculate the excited state population from ground state population
-    pub fn calculate_excited_state(&mut self) {
-        self.excited = 1. - self.ground;
+    impl<T> TwoLevelPopulation<T>
+    where
+        T: TransitionComponent,
+    {
+        /// Calculate the ground state population from excited state population
+        pub fn calculate_ground_state(&mut self) {
+            self.ground = 1. - self.excited;
+        }
+        /// Calculate the excited state population from ground state population
+        pub fn calculate_excited_state(&mut self) {
+            self.excited = 1. - self.ground;
+        }
     }
 }
 
@@ -68,7 +70,7 @@ pub fn calculate_two_level_population<T: TransitionComponent>(
     twolevel: &mut TwoLevelPopulation<T>,
 ) {
     twolevel.excited = total.rate / (T::gamma() + 2. * total.rate);
-    twolevel.calculate_ground_state();
+    twolevel.ground = 1. - twolevel.excited;
 }
 
 #[cfg(test)]

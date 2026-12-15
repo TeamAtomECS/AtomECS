@@ -1,43 +1,50 @@
 //! Calculation of scattering events of photons with atoms
 
-
-use super::CoolingLight;
-use crate::integrator::Timestep;
-use crate::laser::index::LaserIndex;
-use crate::laser_cooling::rate::{RateCoefficient, TotalRateCoefficient};
-use crate::per_atom::{per_atom, Linked, PerOther, Random};
-use crate::laser_cooling::twolevel::TwoLevelPopulation;
-use bevy::prelude::*;
-use serde::{Deserialize, Serialize};
-use std::fmt;
-use std::marker::PhantomData;
-
 use super::transition::TransitionComponent;
+use crate::integrator::Timestep;
+use crate::laser_cooling::rate::{RateCoefficient, TotalRateCoefficient};
+use crate::laser_cooling::twolevel::TwoLevelPopulation;
+use crate::per_atom::{gpu_component, per_atom, Random};
+#[allow(unused_imports)]
+use crate::real::{self, *, Real, Vector3};
+
+cpu! {
+    use super::CoolingLight;
+    use core::marker::PhantomData;
+    use crate::gpu_data::{GpuData, Leaf};
+    use crate::laser::index::LaserIndex;
+    use crate::per_atom::{Linked, PerOther};
+    use bevy::prelude::*;
+    use serde::{Deserialize, Serialize};
+    use std::fmt;
+}
 
 /// Holds the total number of photons that the atom is expected to scatter
 /// in the current simulation step from all beams.
 ///
 /// This is an early estimation used to determine the more precise `ExpectedPhotonsScattered`
 /// afterwards.
+#[gpu_component]
 #[derive(Clone, Copy, Serialize, Component)]
 pub struct TotalPhotonsScattered<T>
 where
     T: TransitionComponent,
 {
     /// Number of photons scattered from all beams
-    pub total: f64,
+    pub total: Real,
     phantom: PhantomData<T>,
 }
 
-impl<T> Default for TotalPhotonsScattered<T>
-where
-    T: TransitionComponent,
-{
-    fn default() -> Self {
-        TotalPhotonsScattered {
-            /// Number of photons scattered from all beams
-            total: f64::NAN,
-            phantom: PhantomData,
+cpu! {
+    impl<T> Default for TotalPhotonsScattered<T>
+    where
+        T: TransitionComponent,
+    {
+        fn default() -> Self {
+            TotalPhotonsScattered {
+                total: f64::NAN,
+                phantom: PhantomData,
+            }
         }
     }
 }
@@ -55,39 +62,42 @@ pub fn calculate_mean_total_photons_scattered<T: TransitionComponent>(
 }
 
 /// The number of photons scattered by the atom from a single, specific beam
+#[gpu_component]
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct ExpectedPhotonsScattered<T>
 where
     T: TransitionComponent,
 {
     ///photons scattered by the atom from a specific beam
-    scattered: f64,
+    scattered: Real,
     phantom: PhantomData<T>,
 }
-impl<T> Default for ExpectedPhotonsScattered<T>
-where
-    T: TransitionComponent,
-{
-    fn default() -> Self {
-        ExpectedPhotonsScattered {
-            ///photons scattered by the atom from a specific beam
-            scattered: 0.0,
-            phantom: PhantomData,
+
+cpu! {
+    impl<T> Default for ExpectedPhotonsScattered<T>
+    where
+        T: TransitionComponent,
+    {
+        fn default() -> Self {
+            ExpectedPhotonsScattered {
+                scattered: 0.0,
+                phantom: PhantomData,
+            }
         }
     }
-}
 
-impl<T: TransitionComponent> PerOther for ExpectedPhotonsScattered<T> {
-    type Index = LaserIndex;
-}
-impl<T: TransitionComponent> fmt::Display for ExpectedPhotonsScattered<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.scattered.fmt(f)
+    impl<T: TransitionComponent> PerOther for ExpectedPhotonsScattered<T> {
+        type Index = LaserIndex;
     }
-}
+    impl<T: TransitionComponent> fmt::Display for ExpectedPhotonsScattered<T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.scattered.fmt(f)
+        }
+    }
 
-/// Component that holds an [ExpectedPhotonsScattered] for each laser.
-pub type ExpectedPhotonsScatteredVector<T, const N: usize> = Linked<ExpectedPhotonsScattered<T>, N>;
+    /// Component that holds an [ExpectedPhotonsScattered] for each laser.
+    pub type ExpectedPhotonsScatteredVector<T, const N: usize> = Linked<ExpectedPhotonsScattered<T>, N>;
+}
 
 /// Calculates the expected mean number of Photons scattered by each laser in one iteration step
 ///
@@ -117,62 +127,94 @@ pub fn calculate_expected_photons_scattered<T: TransitionComponent>(
 /// of a sampling process from a poisson distribution where the lambda parameter is
 /// `ExpectedPhotonsScattered`. This adds an additional degree of randomness to
 /// the simulation that helps to recreate the recoil limit.  
+#[gpu_component]
 #[derive(Deserialize, Serialize, Clone, Copy)]
 pub struct ActualPhotonsScattered<T>
 where
     T: TransitionComponent,
 {
     ///  number of photons actually scattered by an atomic transition from a specific beam.
-    pub scattered: f64,
+    pub scattered: Real,
     phantom: PhantomData<T>,
 }
 
-impl<T> Default for ActualPhotonsScattered<T>
-where
-    T: TransitionComponent,
-{
-    fn default() -> Self {
-        ActualPhotonsScattered {
-            ///  number of photons actually scattered by the atom from a specific beam
-            scattered: 0.0,
-            phantom: PhantomData,
+cpu! {
+    impl<T> Default for ActualPhotonsScattered<T>
+    where
+        T: TransitionComponent,
+    {
+        fn default() -> Self {
+            ActualPhotonsScattered {
+                scattered: 0.0,
+                phantom: PhantomData,
+            }
+        }
+    }
+
+    impl<T: TransitionComponent> PerOther for ActualPhotonsScattered<T> {
+        type Index = LaserIndex;
+    }
+    impl<T: TransitionComponent> fmt::Display for ActualPhotonsScattered<T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.scattered.fmt(f)
+        }
+    }
+
+    /// Component that holds an [ActualPhotonsScattered] for each laser.
+    pub type ActualPhotonsScatteredVector<T, const N: usize> = Linked<ActualPhotonsScattered<T>, N>;
+    impl<T, const N: usize> Linked<ActualPhotonsScattered<T>, N>
+    where
+        T: TransitionComponent,
+    {
+        /// Calculate the sum of all entries
+        pub fn calculate_total_scattered(&self) -> u64 {
+            let mut sum: f64 = 0.0;
+            for item in &self.contents {
+                sum += item.scattered;
+            }
+            sum as u64
         }
     }
 }
 
-impl<T: TransitionComponent> PerOther for ActualPhotonsScattered<T> {
-    type Index = LaserIndex;
-}
-impl<T: TransitionComponent> fmt::Display for ActualPhotonsScattered<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.scattered.fmt(f)
-    }
-}
-
-/// Component that holds an [ActualPhotonsScattered] for each laser.
-pub type ActualPhotonsScatteredVector<T, const N: usize> = Linked<ActualPhotonsScattered<T>, N>;
-impl<T, const N: usize> Linked<ActualPhotonsScattered<T>, N>
-where
-    T: TransitionComponent,
-{
-    /// Calculate the sum of all entries
-    pub fn calculate_total_scattered(&self) -> u64 {
-        let mut sum: f64 = 0.0;
-        for item in &self.contents {
-            sum += item.scattered;
-        }
-        sum as u64
-    }
-}
 /// If this is added as a resource, the number of actual photons will be drawn from a poisson distribution.
 ///
 /// Otherwise, the entries of `ActualPhotonsScatteredVector` will be identical with those of
 /// `ExpectedPhotonsScatteredVector`.
-#[derive(Clone, Copy, Resource, Default)]
+#[cfg_attr(not(target_arch = "spirv"), derive(Resource, Default))]
+#[derive(Clone, Copy)]
 pub enum ScatteringFluctuationsOption {
     Off,
-    #[default]
+    #[cfg_attr(not(target_arch = "spirv"), default)]
     On,
+}
+
+cpu! {
+    impl GpuData for ScatteringFluctuationsOption {
+        fn size() -> usize {
+            4
+        }
+        fn put(&self, out: &mut Vec<u8>) {
+            (matches!(self, Self::On) as u32).put(1.0, None, out)
+        }
+        fn get(from: &mut &[u8]) -> Self {
+            match u32::get(from, 1.0, None) {
+                0 => Self::Off,
+                _ => Self::On,
+            }
+        }
+    }
+}
+#[cfg(target_arch = "spirv")]
+impl Stored for ScatteringFluctuationsOption {
+    type As = u32;
+    #[inline]
+    fn unpack(on: &u32) -> Self {
+        match on {
+            0 => Self::Off,
+            _ => Self::On,
+        }
+    }
 }
 
 /// Calcutates the actual number of photons scattered by each CoolingLight entity in one iteration step
@@ -193,12 +235,13 @@ pub fn calculate_actual_photons_scattered<T: TransitionComponent>(
 }
 
 /// The number of photons actually scattered by the atom from all beams. The sum of [ActualPhotonsScattered].
+#[gpu_component]
 #[derive(Clone, Copy, Default, Serialize, Component)]
 pub struct TotalActualPhotonsScattered<T>
 where
     T: TransitionComponent,
 {
-    pub total: f64,
+    pub total: Real,
     phantom: PhantomData<T>,
 }
 

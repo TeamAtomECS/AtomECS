@@ -1,35 +1,44 @@
 //! Calculate the intensity of laser beams
 
-use crate::per_atom::{per_atom, Linked, PerOther};
 use super::frame::Frame;
 use super::gaussian::{get_gaussian_beam_intensity, CircularMask, GaussianBeam};
 use crate::atom::Position;
-use crate::laser::index::LaserIndex;
-use bevy::prelude::*;
-use serde::Serialize;
+use crate::per_atom::{gpu_component, per_atom};
+#[allow(unused_imports)]
+use crate::real::{self, *, Real, Vector3};
+
+cpu! {
+    use crate::laser::index::LaserIndex;
+    use crate::per_atom::{Linked, PerOther};
+    use bevy::prelude::*;
+    use serde::Serialize;
+}
 
 /// Represents the laser intensity at the position of the atom with respect to a certain laser beam
+#[gpu_component]
 #[derive(Clone, Copy, Serialize)]
 pub struct LaserIntensitySampler {
     /// Intensity in SI units of W/m^2
-    pub intensity: f64,
+    #[gpu(unit = WATT / (METRE * METRE))]
+    pub intensity: Real,
 }
 
-impl Default for LaserIntensitySampler {
-    fn default() -> Self {
-        LaserIntensitySampler {
-            /// Intensity in SI units of W/m^2
-            intensity: f64::NAN,
+cpu! {
+    impl Default for LaserIntensitySampler {
+        fn default() -> Self {
+            LaserIntensitySampler {
+                intensity: f64::NAN,
+            }
         }
     }
-}
 
-impl PerOther for LaserIntensitySampler {
-    type Index = LaserIndex;
-}
+    impl PerOther for LaserIntensitySampler {
+        type Index = LaserIndex;
+    }
 
-/// Component that holds a [LaserIntensitySampler] for each laser.
-pub type LaserIntensitySamplers<const N: usize> = Linked<LaserIntensitySampler, N>;
+    /// Component that holds a [LaserIntensitySampler] for each laser.
+    pub type LaserIntensitySamplers<const N: usize> = Linked<LaserIntensitySampler, N>;
+}
 
 /// System that calculates the intensity of [GaussianBeam] lasers at the [Position] of each [LaserIntensitySamplers].
 ///
@@ -40,8 +49,8 @@ pub type LaserIntensitySamplers<const N: usize> = Linked<LaserIntensitySampler, 
 #[per_atom(other_filter = With<FilterT>)]
 pub fn sample_laser_intensities<FilterT: Component>(
     #[other] gaussian: &GaussianBeam,
-    #[other] mask: Option<&CircularMask>,
-    #[other] frame: Option<&Frame>,
+    #[other] mask: Option<CircularMask>,
+    #[other] frame: Option<Frame>,
     position: &Position,
     #[linked] sampler: &mut LaserIntensitySampler,
 ) {

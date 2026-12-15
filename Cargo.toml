@@ -16,6 +16,7 @@ resolver = "2"
 
 [workspace]
 members = ["kernels", "macros"]
+exclude = ["kernels/shaders"]
 default-members = [".", "kernels", "macros"]
 
 [dependencies]

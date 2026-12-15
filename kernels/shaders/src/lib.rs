@@ -1,0 +1,96 @@
+//! The GPU kernels of AtomECS: one for each `#[per_atom]` function, and each transition it is used with.
+//!
+//! Build with `cargo gpu build` in this directory. Kernels which a user's own functions or transitions need are made in
+//! the same way, in a crate of their own.
+#![cfg(target_arch = "spirv")]
+#![no_std]
+
+/// Kernels that do not depend on the transition.
+pub mod common {
+    use atomecs::atom::*;
+    use atomecs::dipole::force::*;
+    use atomecs::dipole::*;
+    use atomecs::gravity::*;
+    use atomecs::integrator::*;
+    use atomecs::laser::frame::*;
+    use atomecs::laser::gaussian::*;
+    use atomecs::laser::intensity::*;
+    use atomecs::laser::intensity_gradient::*;
+    use atomecs::laser_cooling::doppler::*;
+    use atomecs::laser_cooling::*;
+    use atomecs::magnetic::analytic::*;
+    use atomecs::magnetic::force::*;
+    use atomecs::magnetic::quadrupole::*;
+    use atomecs::magnetic::uniform::*;
+    use atomecs::magnetic::*;
+
+    atomecs::velocity_verlet_integrate_position_kernel!();
+    atomecs::velocity_verlet_integrate_velocity_kernel!();
+    atomecs::clear_force_kernel!();
+    atomecs::apply_gravitational_forces_kernel!();
+    atomecs::clear_magnetic_field_sampler_kernel!();
+    atomecs::calculate_magnetic_field_magnitude_kernel!();
+    atomecs::calculate_magnetic_field_magnitude_gradient_kernel!();
+    atomecs::apply_magnetic_forces_kernel!();
+    atomecs::apply_dipole_force_system_kernel!();
+    atomecs::calculate_doppler_shift_kernel!();
+    /// The type parameter only chooses lasers, on the CPU.
+    pub mod intensity {
+        use super::*;
+        atomecs::sample_laser_intensities_kernel!(());
+        atomecs::sample_gaussian_laser_intensity_gradient_kernel!(());
+    }
+    pub mod quadrupole_3d {
+        use super::*;
+        atomecs::calculate_field_contributions_kernel!(QuadrupoleField3D, 100);
+    }
+    pub mod quadrupole_2d {
+        use super::*;
+        atomecs::calculate_field_contributions_kernel!(QuadrupoleField2D, 100);
+    }
+    pub mod uniform {
+        use super::*;
+        atomecs::calculate_field_contributions_kernel!(UniformMagneticField, 100);
+    }
+}
+
+/// Makes the kernels of one transition.
+macro_rules! transition {
+    ($name:ident, $t:ty) => {
+        pub mod $name {
+            use atomecs::atom::*;
+            use atomecs::integrator::*;
+            use atomecs::laser::gaussian::*;
+            use atomecs::laser::intensity::*;
+            use atomecs::laser_cooling::doppler::*;
+            use atomecs::laser_cooling::force::*;
+            use atomecs::laser_cooling::photons_scattered::*;
+            use atomecs::laser_cooling::rate::*;
+            use atomecs::laser_cooling::sampler::*;
+            use atomecs::laser_cooling::transition::*;
+            use atomecs::laser_cooling::twolevel::*;
+            use atomecs::laser_cooling::zeeman::*;
+            use atomecs::laser_cooling::*;
+            use atomecs::magnetic::*;
+            use atomecs::per_atom::Random;
+            use atomecs::species::*;
+
+            atomecs::calculate_zeeman_shift_kernel!($t);
+            atomecs::calculate_laser_detuning_kernel!($t);
+            atomecs::calculate_rate_coefficients_kernel!($t);
+            atomecs::clear_total_rate_kernel!($t);
+            atomecs::add_to_total_rate_kernel!($t);
+            atomecs::calculate_two_level_population_kernel!($t);
+            atomecs::calculate_mean_total_photons_scattered_kernel!($t);
+            atomecs::calculate_expected_photons_scattered_kernel!($t);
+            atomecs::calculate_actual_photons_scattered_kernel!($t);
+            atomecs::clear_total_actual_photons_kernel!($t);
+            atomecs::add_to_total_actual_photons_kernel!($t);
+            atomecs::calculate_absorption_forces_kernel!($t);
+            atomecs::calculate_emission_forces_kernel!($t);
+        }
+    };
+}
+transition!(strontium88_461, Strontium88_461);
+transition!(rubidium87_780d2, Rubidium87_780D2);
+transition!(strontium88_689, Strontium88_689);

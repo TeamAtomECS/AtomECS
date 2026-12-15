@@ -1,80 +1,87 @@
 //! Common atom components and systems.
 
-use bevy::ecs::{lifecycle::HookContext, world::DeferredWorld};
-use bevy::prelude::*;
-use nalgebra::{Vector3};
+use crate::per_atom::gpu_component;
+#[allow(unused_imports)]
+use crate::real::{self, *, Real, Vector3};
 
-//use serde::{Deserialize, Serialize};
-use std::fmt;
+cpu! {
+    use bevy::ecs::{lifecycle::HookContext, world::DeferredWorld};
+    use bevy::prelude::*;
+    use std::fmt;
+}
 
 /// Position of an entity in space, with respect to cartesian x,y,z axes.
 ///
 /// SI units (metres)
-#[derive(Clone, Component)]
+#[gpu_component]
+#[derive(Clone, Copy, Component)]
 pub struct Position {
     /// position in 3D in units of m
-    pub pos: Vector3<f64>,
+    #[gpu(unit = METRE, fixed = 6)]
+    pub pos: Vector3,
 }
-impl Default for Position {
-    fn default() -> Self {
-        Position {
-            /// position in 3D in units of m
-            pos: Vector3::new(0.0, 0.0, 0.0),
+
+cpu! {
+    impl Default for Position {
+        fn default() -> Self {
+            Position {
+                pos: Vector3::new(0.0, 0.0, 0.0),
+            }
+        }
+    }
+
+    impl fmt::Display for Position {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "({:?},{:?},{:?})", self.pos[0], self.pos[1], self.pos[2])
         }
     }
 }
 
-impl fmt::Display for Position {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "({:?},{:?},{:?})", self.pos[0], self.pos[1], self.pos[2])
-    }
-}
-// impl BinaryConversion for Position {
-//     fn data(&self) -> Vec<f64> {
-//         vec![self.pos[0], self.pos[1], self.pos[2]]
-//     }
-// }
-
 /// Velocity of an entity in space, with respect to cartesian x,y,z axes.
 ///
 /// SI units (metres/second)
+#[gpu_component]
 #[derive(Clone, Copy, Component)]
 pub struct Velocity {
     /// velocity vector in 3D in units of m/s
-    pub vel: Vector3<f64>,
+    #[gpu(unit = METRE / SECOND, fixed = 16)]
+    pub vel: Vector3,
 }
-impl fmt::Display for Velocity {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "({:?},{:?},{:?})", self.vel[0], self.vel[1], self.vel[2])
-    }
-}
-// impl BinaryConversion for Velocity {
-//     fn data(&self) -> Vec<f64> {
-//         vec![self.vel[0], self.vel[1], self.vel[2]]
-//     }
-// }
 
-/// Initial velocity of an atom.
-///
-/// See [Velocity](struct.Velocity.html).
-#[derive(Component)]
-pub struct InitialVelocity {
-    /// velocity vector in 3D in units of m/s
-    pub vel: Vector3<f64>,
+cpu! {
+    impl fmt::Display for Velocity {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "({:?},{:?},{:?})", self.vel[0], self.vel[1], self.vel[2])
+        }
+    }
+
+    /// Initial velocity of an atom.
+    ///
+    /// See [Velocity](struct.Velocity.html).
+    #[derive(Component)]
+    pub struct InitialVelocity {
+        /// velocity vector in 3D in units of m/s
+        pub vel: Vector3,
+    }
 }
 
 /// Force applied to an entity, with respect to cartesian x,y,z axes.
 ///
 /// SI units (Newtons)
+#[gpu_component]
 #[derive(Copy, Clone, Component)]
 pub struct Force {
     /// force vector in 3D in units of N
-    pub force: Vector3<f64>,
+    #[gpu(unit = NEWTON)]
+    pub force: Vector3,
 }
-impl Default for Force {
-    fn default() -> Self {
-        Force {
-            force: Vector3::new(0.0, 0.0, 0.0),
+
+cpu! {
+    impl Default for Force {
+        fn default() -> Self {
+            Force {
+                force: Vector3::new(0.0, 0.0, 0.0),
+            }
         }
     }
 }
@@ -82,41 +89,44 @@ impl Default for Force {
 /// Inertial and Gravitational mass of an entity
 ///
 /// Mass is specified in atom mass units (amu).
-#[derive(Clone, Component)]
+#[gpu_component]
+#[derive(Clone, Copy, Component)]
 pub struct Mass {
     /// mass value in atom mass units
-    pub value: f64,
+    pub value: Real,
 }
 
-/// Component that marks an entity as an [atom](struct.Atom.html).
-/// This provides a simple way for systems to get only [atom](struct.Atom.html)s, even though non-atom entities may also share components, eg [position](struct.Position.html).
-///
-/// Systems defined with [`#[per_atom]`](crate::per_atom) only run for atoms.
-#[derive(Default, Component)]
-#[component(on_add = number_atom)]
-#[require(AtomNumber)]
-pub struct Atom;
+cpu! {
+    /// Component that marks an entity as an [atom](struct.Atom.html).
+    /// This provides a simple way for systems to get only [atom](struct.Atom.html)s, even though non-atom entities may also share components, eg [position](struct.Position.html).
+    ///
+    /// Systems defined with [`#[per_atom]`](crate::per_atom) only run for atoms.
+    #[derive(Default, Component)]
+    #[component(on_add = number_atom)]
+    #[require(AtomNumber)]
+    pub struct Atom;
 
-/// Counts atoms in the order they are created. Assigned when [Atom] is added.
-///
-/// Unlike an [Entity], it is never used again for another atom. Random numbers depend on it.
-#[derive(Default, Component, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct AtomNumber(pub u32);
+    /// Counts atoms in the order they are created. Assigned when [Atom] is added.
+    ///
+    /// Unlike an [Entity], it is never used again for another atom. Random numbers depend on it.
+    #[derive(Default, Component, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    pub struct AtomNumber(pub u32);
 
-/// The number of atoms created so far.
-#[derive(Default, Resource)]
-struct AtomsCreated(u32);
+    /// The number of atoms created so far.
+    #[derive(Default, Resource)]
+    struct AtomsCreated(u32);
 
-fn number_atom(mut world: DeferredWorld, context: HookContext) {
-    // A hook cannot add the resource itself, so use a command. It runs as soon as the atom is complete.
-    world.commands().queue(move |world: &mut World| {
-        let mut created = world.get_resource_or_init::<AtomsCreated>();
-        let number = created.0;
-        created.0 = number.wrapping_add(1);
-        if let Some(mut atom) = world.get_mut::<AtomNumber>(context.entity) {
-            atom.0 = number;
-        }
-    });
+    fn number_atom(mut world: DeferredWorld, context: HookContext) {
+        // A hook cannot add the resource itself, so use a command. It runs as soon as the atom is complete.
+        world.commands().queue(move |world: &mut World| {
+            let mut created = world.get_resource_or_init::<AtomsCreated>();
+            let number = created.0;
+            created.0 = number.wrapping_add(1);
+            if let Some(mut atom) = world.get_mut::<AtomNumber>(context.entity) {
+                atom.0 = number;
+            }
+        });
+    }
 }
 
 #[cfg(test)]

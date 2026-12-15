@@ -1,13 +1,18 @@
 //! The force of gravity.
 
 use crate::atom::{Force, Mass};
-use crate::constant;
-use crate::per_atom::per_atom;
-use bevy::prelude::*;
-use nalgebra::Vector3;
+use crate::constant::working as constant;
+use crate::per_atom::{gpu_component, per_atom};
+#[allow(unused_imports)]
+use crate::real::{self, *, Real, Vector3};
+
+cpu! {
+    use bevy::prelude::*;
+}
 
 /// A resource that indicates that the simulation should apply the force of gravity.
-#[derive(Resource, Default)]
+#[gpu_component]
+#[derive(Resource, Default, Clone, Copy)]
 pub struct GravityConfiguration {
     pub apply_gravity: bool,
 }

@@ -1,63 +1,105 @@
 //! Calculation of the total detuning for specific atoms and CoolingLight entities
 
-use crate::laser_cooling::doppler::DopplerShiftSampler;
-use crate::per_atom::{per_atom, Linked, PerOther};
 use super::transition::TransitionComponent;
 use super::zeeman::ZeemanShiftSampler;
-use super::CoolingLight;
-use crate::constant;
-use crate::laser::index::LaserIndex;
-use bevy::prelude::*;
-use std::f64;
-use std::marker::PhantomData;
-extern crate nalgebra;
+use crate::laser_cooling::doppler::DopplerShiftSampler;
+use crate::per_atom::{gpu_component, per_atom};
+#[allow(unused_imports)]
+use crate::real::{self, *, Real, Vector3};
+
+cpu! {
+    use core::marker::PhantomData;
+    use super::CoolingLight;
+    use crate::constant;
+    use crate::laser::index::LaserIndex;
+    use crate::per_atom::{Linked, PerOther};
+    use bevy::prelude::*;
+}
+
+/// The angular frequency of a [CoolingLight] above transition `T`, in rad/s. Added to every [CoolingLight].
+///
+/// It is worked out on the CPU, by [calculate_laser_detunings], as `f32` cannot resolve the difference between two
+/// optical frequencies.
+#[gpu_component]
+#[derive(Component, Clone, Copy)]
+pub struct LaserDetuning<T>
+where
+    T: TransitionComponent,
+{
+    #[gpu(unit = 1.0 / SECOND)]
+    pub detuning: Real,
+    phantom: PhantomData<T>,
+}
 
 /// Represents total detuning of the atom's transition with respect to each beam
+#[gpu_component]
 #[derive(Clone, Copy)]
 pub struct LaserDetuningSampler<T>
 where
     T: TransitionComponent,
 {
     /// Laser detuning of the sigma plus transition with respect to laser beam, in SI units of rad/s
-    pub detuning_sigma_plus: f64,
+    #[gpu(unit = 1.0 / SECOND)]
+    pub detuning_sigma_plus: Real,
     /// Laser detuning of the sigma minus transition with respect to laser beam, in SI units of rad/s
-    pub detuning_sigma_minus: f64,
+    #[gpu(unit = 1.0 / SECOND)]
+    pub detuning_sigma_minus: Real,
     /// Laser detuning of the pi transition with respect to laser beam, in SI units of rad/s
-    pub detuning_pi: f64,
+    #[gpu(unit = 1.0 / SECOND)]
+    pub detuning_pi: Real,
     phantom: PhantomData<T>,
 }
 
-impl<T> Default for LaserDetuningSampler<T>
-where
-    T: TransitionComponent,
-{
-    fn default() -> Self {
-        LaserDetuningSampler {
-            detuning_sigma_plus: f64::NAN,
-            detuning_sigma_minus: f64::NAN,
-            detuning_pi: f64::NAN,
-            phantom: PhantomData,
+cpu! {
+    impl<T: TransitionComponent> Default for LaserDetuning<T> {
+        fn default() -> Self {
+            LaserDetuning {
+                detuning: f64::NAN,
+                phantom: PhantomData,
+            }
         }
     }
-}
 
-impl<T: TransitionComponent> PerOther for LaserDetuningSampler<T> {
-    type Index = LaserIndex;
-}
+    /// Works out the [LaserDetuning] of each [CoolingLight].
+    pub fn calculate_laser_detunings<T: TransitionComponent>(
+        mut lasers: Query<(&CoolingLight, &mut LaserDetuning<T>)>,
+    ) {
+        for (cooling, mut laser) in &mut lasers {
+            laser.detuning = 2.0 * constant::PI * (constant::C / cooling.wavelength - T::frequency());
+        }
+    }
 
-/// Component that holds a [LaserDetuningSampler] for each laser.
-pub type LaserDetuningSamplers<T, const N: usize> = Linked<LaserDetuningSampler<T>, N>;
+    impl<T> Default for LaserDetuningSampler<T>
+    where
+        T: TransitionComponent,
+    {
+        fn default() -> Self {
+            LaserDetuningSampler {
+                detuning_sigma_plus: f64::NAN,
+                detuning_sigma_minus: f64::NAN,
+                detuning_pi: f64::NAN,
+                phantom: PhantomData,
+            }
+        }
+    }
+
+    impl<T: TransitionComponent> PerOther for LaserDetuningSampler<T> {
+        type Index = LaserIndex;
+    }
+
+    /// Component that holds a [LaserDetuningSampler] for each laser.
+    pub type LaserDetuningSamplers<T, const N: usize> = Linked<LaserDetuningSampler<T>, N>;
+}
 
 /// Calculates the total laser detuning for each atom with respect to each [CoolingLight].
 #[per_atom(filter = With<T>)]
 pub fn calculate_laser_detuning<T: TransitionComponent>(
-    #[other] cooling: &CoolingLight,
+    #[other] laser: &LaserDetuning<T>,
     #[linked] doppler: &DopplerShiftSampler,
     zeeman: &ZeemanShiftSampler<T>,
     #[linked] detuning: &mut LaserDetuningSampler<T>,
 ) {
-    let without_zeeman = 2.0 * constant::PI * (constant::C / cooling.wavelength - T::frequency())
-        - doppler.doppler_shift;
+    let without_zeeman = laser.detuning - doppler.doppler_shift;
 
     detuning.detuning_sigma_plus = without_zeeman - zeeman.sigma_plus;
     detuning.detuning_sigma_minus = without_zeeman - zeeman.sigma_minus;
@@ -89,7 +131,8 @@ pub mod tests {
             .insert(LaserIndex {
                 index: 0,
                 initiated: true,
-            });
+            })
+            .insert(LaserDetuning::<Strontium88_461>::default());
 
         let mut zss = ZeemanShiftSampler::<Strontium88_461>::default();
         zss.sigma_pi = 0.0;
@@ -111,7 +154,14 @@ pub mod tests {
             })
             .id();
 
-        app.add_systems(Update, calculate_laser_detuning::<1, Strontium88_461>);
+        app.add_systems(
+            Update,
+            (
+                calculate_laser_detunings::<Strontium88_461>,
+                calculate_laser_detuning::<1, Strontium88_461>,
+            )
+                .chain(),
+        );
         app.update();
 
         assert_approx_eq!(

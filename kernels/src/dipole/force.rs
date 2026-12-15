@@ -1,10 +1,12 @@
 use crate::laser::intensity_gradient::LaserIntensityGradientSampler;
-use crate::per_atom::per_atom;
-use bevy::prelude::*;
-extern crate nalgebra;
 use crate::atom::Force;
-use crate::dipole::DipoleLight;
 use crate::dipole::Polarizability;
+use crate::per_atom::per_atom;
+
+cpu! {
+    use crate::dipole::DipoleLight;
+    use bevy::prelude::*;
+}
 
 /// Calculates forces exerted onto the atoms by dipole laser beams.
 ///

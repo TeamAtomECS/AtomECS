@@ -1,49 +1,59 @@
 //! Calculation of [RateCoefficients] used in the rate equation formalism of laser cooling.
 
-extern crate serde;
-
-use crate::laser::intensity::LaserIntensitySampler;
-use crate::laser_cooling::sampler::LaserDetuningSampler;
-use crate::per_atom::{per_atom, Linked, PerOther};
-use std::marker::PhantomData;
-
 use super::transition::{TransitionComponent, TransitionStatus};
 use super::CoolingLight;
 use crate::laser::gaussian::GaussianBeam;
-use crate::laser::index::LaserIndex;
+use crate::laser::intensity::LaserIntensitySampler;
+use crate::laser_cooling::sampler::LaserDetuningSampler;
 use crate::magnetic::MagneticFieldSampler;
-use bevy::prelude::*;
-use serde::Serialize;
+use crate::per_atom::{gpu_component, per_atom};
+#[allow(unused_imports)]
+use crate::real::{self, *, Real, Vector3};
+
+cpu! {
+    use core::marker::PhantomData;
+    use crate::laser::index::LaserIndex;
+    use crate::per_atom::{Linked, PerOther};
+    use bevy::prelude::*;
+    use serde::Serialize;
+}
 
 /// Represents the rate coefficient of the atom with respect to a specific [CoolingLight] entity, for the given transition.
+#[gpu_component]
 #[derive(Clone, Copy, Serialize)]
 pub struct RateCoefficient<T>
 where
     T: TransitionComponent,
 {
     /// rate coefficient in Hz
-    pub rate: f64,
+    #[gpu(unit = 1.0 / SECOND)]
+    pub rate: Real,
     phantom: PhantomData<T>,
 }
-impl<T> Default for RateCoefficient<T>
-where
-    T: TransitionComponent,
-{
-    fn default() -> Self {
-        RateCoefficient {
-            /// rate coefficient in Hz
-            rate: f64::NAN,
-            phantom: PhantomData,
+
+cpu! {
+    impl<T> Default for RateCoefficient<T>
+    where
+        T: TransitionComponent,
+    {
+        fn default() -> Self {
+            RateCoefficient {
+                rate: f64::NAN,
+                phantom: PhantomData,
+            }
         }
     }
+
+    impl<T: TransitionComponent> PerOther for RateCoefficient<T> {
+        type Index = LaserIndex;
+    }
+
+    /// Component that holds a [RateCoefficient] for each laser.
+    pub type RateCoefficients<T, const N: usize> = Linked<RateCoefficient<T>, N>;
 }
 
-impl<T: TransitionComponent> PerOther for RateCoefficient<T> {
-    type Index = LaserIndex;
-}
-
-/// Component that holds a [RateCoefficient] for each laser.
-pub type RateCoefficients<T, const N: usize> = Linked<RateCoefficient<T>, N>;
+/// A field weaker than this, squared, has no direction.
+const NO_FIELD: Real = (10.0 * f64::EPSILON * unit::TESLA * unit::TESLA) as Real;
 
 /// Calculates the TwoLevel approach rate coefficients for all atoms for all
 /// CoolingLight entities
@@ -71,7 +81,7 @@ pub fn calculate_rate_coefficients<T: TransitionComponent>(
     }
 
     // A field this weak has no direction. This avoids dividing by zero.
-    let costheta = if bfield.field.norm_squared() < (10.0 * f64::EPSILON) {
+    let costheta = if bfield.field.norm_squared() < NO_FIELD {
         0.0
     } else {
         gaussian
@@ -83,10 +93,10 @@ pub fn calculate_rate_coefficients<T: TransitionComponent>(
     let prefactor = T::rate_prefactor() * intensity.intensity;
     let gamma = T::gamma();
 
-    let scatter1 = 0.25 * (cooling.polarization as f64 * costheta + 1.).powi(2) * prefactor
+    let scatter1 = 0.25 * (cooling.polarization as Real * costheta + 1.).powi(2) * prefactor
         / (detuning.detuning_sigma_plus.powi(2) + (gamma / 2.0).powi(2));
 
-    let scatter2 = 0.25 * (cooling.polarization as f64 * costheta - 1.).powi(2) * prefactor
+    let scatter2 = 0.25 * (cooling.polarization as Real * costheta - 1.).powi(2) * prefactor
         / (detuning.detuning_sigma_minus.powi(2) + (gamma / 2.0).powi(2));
 
     let scatter3 = 0.5 * (1. - costheta.powi(2)) * prefactor
@@ -95,13 +105,15 @@ pub fn calculate_rate_coefficients<T: TransitionComponent>(
 }
 
 /// The sum of the [RateCoefficient]s of all cooling lasers, for one atom.
+#[gpu_component]
 #[derive(Clone, Copy, Default, Serialize, Component)]
 pub struct TotalRateCoefficient<T>
 where
     T: TransitionComponent,
 {
     /// total rate in Hz
-    pub rate: f64,
+    #[gpu(unit = 1.0 / SECOND)]
+    pub rate: Real,
     phantom: PhantomData<T>,
 }
 

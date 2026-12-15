@@ -36,7 +36,7 @@
 //! | `x: Res<X>` | A resource. It cannot be changed. |
 //! | `random: &mut Random` | Random numbers, see [crate::random]. |
 //! | `#[other] x: &X` | A component of another entity, such as a laser or a magnetic field. The function runs once for each atom and each of these entities. |
-//! | `#[other] x: Option<&X>` | The same, for a component that some of these entities lack. |
+//! | `#[other] x: Option<X>` | The same, for a component that some of these entities lack. It is taken by value, as GPUs have no null references. |
 //! | `#[linked] x: &X`, `#[linked] x: &mut X` | A value that belongs to an atom *and* a laser, such as the intensity of that laser at the atom. |
 //!
 //! All `#[other]` arguments belong to the same entity, which is never an [Atom](crate::atom::Atom).
