@@ -296,7 +296,7 @@ impl Library {
         for s in &spv[1..] {
             merge(&mut module, &parse(s));
         }
-        let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
+        let info = Validator::new(ValidationFlags::all(), Capabilities::SHADER_INT64)
             .validate(&module)
             .unwrap();
         let entries = module
@@ -443,7 +443,7 @@ impl Library {
         };
         m.entry_points = vec![root];
         naga::compact::compact(&mut m, naga::compact::KeepUnused::No);
-        let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
+        let info = Validator::new(ValidationFlags::all(), Capabilities::SHADER_INT64)
             .validate(&m)
             .unwrap();
         let text =
@@ -594,7 +594,7 @@ impl Library {
                     .map(|a| data(&stages[i], *a))
                     .find(|d| d.0 == Key::Random)
                 {
-                    // The fields of `RandomKey`: seed, stream, atom, step, lane
+                    // The fields of `RandomKey`: seed, stream, atom, step, lane, rounds
                     let lane = if stages[i].over.is_some() {
                         "j + 1u"
                     } else {
@@ -606,6 +606,7 @@ impl Library {
                         "number_b[i]".into(),
                         "random_b[1]".into(),
                         lane.into(),
+                        "random_b[2]".into(),
                     ];
                     let set: String = fields(&text, &ty(&d))
                         .iter()

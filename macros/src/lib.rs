@@ -549,7 +549,7 @@ fn system(attributes: Tokens, mut item: ItemFn) -> Result<Tokens> {
             Role::Atom => quote!(#lib::Arg::atom::<#ty>(#write)),
             Role::Linked => quote!(#lib::Arg::linked::<#ty, N>(#write)),
             Role::Resource => quote!(#lib::Arg::resource::<#ty>(&*#name)),
-            Role::Random => quote!(#lib::Arg::random(#source.seed(), #source.step())),
+            Role::Random => quote!(#lib::Arg::random(#source.seed(), #source.step(), #source.rounds())),
             Role::Other => {
                 let at = position(a);
                 match a.optional {

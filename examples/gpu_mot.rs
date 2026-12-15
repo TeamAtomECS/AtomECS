@@ -67,6 +67,12 @@ fn main() {
     }
     world.insert_resource(Timestep { delta: 1.0e-6 });
     world.insert_resource(atomecs::random::RandomSeed(seed));
+    // `ATOMECS_ROUNDS=10` changes the rounds of Philox, to see what they cost.
+    if let Ok(rounds) = std::env::var("ATOMECS_ROUNDS") {
+        world.insert_resource(atomecs::random::RandomGenerator::Philox {
+            rounds: rounds.parse().unwrap(),
+        });
+    }
     // `ATOMECS_NOISE=off` turns off photon noise, to see what random numbers cost.
     if std::env::var("ATOMECS_NOISE").as_deref() == Ok("off") {
         world.insert_resource(EmissionForceOption::Off);
@@ -128,7 +134,7 @@ fn main() {
     );
     if gpu {
         let g = app.world().resource::<atomecs::gpu::Gpu>();
-        eprintln!("{}: {:?}", g.name, g.counts);
+        eprintln!("{} (64-bit integers: {}): {:?}", g.name, g.int64, g.counts);
         for s in &g.syncs {
             eprintln!("sync: {s}");
         }
