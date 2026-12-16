@@ -6,7 +6,7 @@
 use super::graph::{GpuGraph, KernelEnd, Kind, Node};
 use super::{Gpu, Newer};
 use crate::atom::Atom;
-use crate::record::{Clears, GpuQueue};
+use crate::record::{Clears, GpuQueue, Op};
 use bevy::ecs::component::ComponentId;
 use bevy::ecs::schedule::{
     graph, ApplyDeferred, ConditionWithAccess, FlattenedDependencies, NodeId, ScheduleBuildError,
@@ -33,11 +33,15 @@ pub(super) fn sync(
     // Only functions that use what the system looks at need to run now. Leaving the rest to join later ones makes
     // fewer, larger kernels, which need not store what they pass to each other. But functions read which components
     // atoms have, and their values, when they run, so they must run before any commands that change atoms.
+    //
+    // Atoms made, removed, or given or stripped of components since the last flush must reach the GPU before anything
+    // is copied back. Otherwise a new atom has no slot yet, or has the slot of an atom that was removed (Bevy reuses
+    // entity indices), and gets that atom's values; and a component just inserted is overwritten.
     let pending = {
         let queue = w.resource::<GpuQueue>();
         let ops = queue.ops.lock().unwrap();
         ops.iter().any(|op| match op {
-            crate::record::Op::Stage(s) => {
+            Op::Stage(s) => {
                 everything
                     || deferred
                     || s.args.iter().any(|a| {
@@ -45,7 +49,7 @@ pub(super) fn sync(
                             .is_some_and(|c| w.components().get_id(c.cpu).is_some_and(wanted))
                     })
             }
-            _ => false,
+            Op::Spawn(..) | Op::Despawn(..) | Op::Insert(..) | Op::Remove(..) => true,
         })
     };
     w.resource_scope(|w, mut g: Mut<Gpu>| {
