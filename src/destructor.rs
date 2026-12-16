@@ -1,8 +1,12 @@
 //! Systems and Components used to delete atoms from the simulation.
 //!
 //! Removing atoms that will not be of interest for further simulation (eg, those that escape the trapping region)
-//! ensures that time will not be wasted simulating them. An atom is removed in [SimulationSet::Cleanup] if it is
-//! marked [ToBeDestroyed], or if its [RemovalRequested] flag is raised, as `#[per_atom]` functions can do.
+//! ensures that time will not be wasted simulating them.
+//!
+//! To remove an atom, raise its [RemovalRequested] flag, from a `#[per_atom]` function or any system. This works on
+//! both the CPU and the GPU. [DestroyAtomsPlugin] then marks the atom [ToBeDestroyed] early in
+//! [SimulationSet::Cleanup], and removes it. A CPU system that already uses `Commands` may insert [ToBeDestroyed]
+//! directly instead; it has the same effect.
 
 use crate::atom::Atom;
 use crate::flag::{mark_raised_flags, FlagComponentPairing};
@@ -21,37 +25,25 @@ fn delete_to_be_destroyed_entities(
     });
 }
 
-/// This plugin implements removal of atoms marked as [ToBeDestroyed], or whose [RemovalRequested] flag is raised.
+/// Removes atoms from the simulation, in [SimulationSet::Cleanup]. It is the only part of AtomECS that does: other
+/// plugins, such as [SimulationRegionPlugin](crate::sim_region::SimulationRegionPlugin), ask for atoms to be removed
+/// through [RemovalRequested], and need this plugin.
 ///
 /// See also [crate::destructor].
 pub struct DestroyAtomsPlugin;
 impl Plugin for DestroyAtomsPlugin {
     fn build(&self, app: &mut App) {
-        add_removal(app);
+        configure_simulation_sets(app);
+        app.add_plugins(FlagComponentPairing::<ToBeDestroyed, RemovalRequested>::default());
+        app.add_systems(
+            Update,
+            delete_to_be_destroyed_entities
+                .in_set(SimulationSet::Cleanup)
+                .after(mark_raised_flags::<ToBeDestroyed, RemovalRequested>),
+        );
+        app.register_required_components::<Atom, RemovalRequested>();
     }
 }
-
-/// Removes atoms as [DestroyAtomsPlugin] does. Other plugins that ask for atoms to be removed add it too, which is
-/// why it is not a plugin, which could only be added once.
-pub(crate) fn add_removal(app: &mut App) {
-    if app.world().contains_resource::<RemovalAdded>() {
-        return;
-    }
-    app.init_resource::<RemovalAdded>();
-    configure_simulation_sets(app);
-    app.add_plugins(FlagComponentPairing::<ToBeDestroyed, RemovalRequested>::default());
-    app.add_systems(
-        Update,
-        delete_to_be_destroyed_entities
-            .in_set(SimulationSet::Cleanup)
-            .after(mark_raised_flags::<ToBeDestroyed, RemovalRequested>),
-    );
-    app.register_required_components::<Atom, RemovalRequested>();
-}
-
-/// [add_removal] has run.
-#[derive(Resource, Default)]
-struct RemovalAdded;
 
 /// Marks an entity to be removed from the simulation by [DestroyAtomsPlugin].
 ///

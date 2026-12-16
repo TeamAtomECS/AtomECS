@@ -5,7 +5,7 @@
 
 use crate::atom::Atom;
 use crate::clear::clear_values;
-use crate::destructor::add_removal;
+use crate::destructor::DestroyAtomsPlugin;
 use crate::integrator::AtomECSBatchStrategy;
 use crate::schedule::{configure_simulation_sets, SimulationSet};
 use crate::shapes::{Cuboid, Cylinder, Sphere, Volume};
@@ -22,11 +22,11 @@ fn any_volume<T: Volume + Component>(
 /// Notes whether any simulation volume is inclusive, for [request_removal_outside_region].
 fn update_simulation_volumes(
     volumes: Query<&SimulationVolume>,
-    mut summary: ResMut<SimulationVolumes>,
+    mut state: ResMut<WorldSimulationVolumeState>,
 ) {
-    let any_inclusive = volumes.iter().any(|v| v.is_inclusive());
-    if summary.any_inclusive != any_inclusive {
-        summary.any_inclusive = any_inclusive;
+    let an_inclusive_volume_exists = volumes.iter().any(|v| v.is_inclusive());
+    if state.an_inclusive_volume_exists != an_inclusive_volume_exists {
+        state.an_inclusive_volume_exists = an_inclusive_volume_exists;
     }
 }
 
@@ -43,6 +43,12 @@ pub enum SimRegionSet {
 pub struct SimulationRegionPlugin;
 impl Plugin for SimulationRegionPlugin {
     fn build(&self, app: &mut App) {
+        // Atoms outside the region only have their `RemovalRequested` flag raised. Removing them is left to the one
+        // plugin that removes atoms.
+        assert!(
+            app.is_plugin_added::<DestroyAtomsPlugin>(),
+            "add DestroyAtomsPlugin before SimulationRegionPlugin: it removes the atoms that leave the region"
+        );
         configure_simulation_sets(app);
         app.configure_sets(
             Update,
@@ -78,8 +84,7 @@ impl Plugin for SimulationRegionPlugin {
         );
         // Every atom is tested against the simulation volumes.
         app.register_required_components::<Atom, RegionTest>();
-        app.init_resource::<SimulationVolumes>();
-        add_removal(app);
+        app.init_resource::<WorldSimulationVolumeState>();
         app.init_resource::<AtomECSBatchStrategy>();
     }
 }
@@ -94,7 +99,7 @@ pub mod tests {
     #[test]
     fn test_clear_region_tests_system() {
         let mut app = App::new();
-        app.add_plugins(SimulationRegionPlugin);
+        app.add_plugins((DestroyAtomsPlugin, SimulationRegionPlugin));
         // Far outside the volume, so not removed, but tested.
         let tester = app
             .world_mut()
@@ -178,10 +183,17 @@ pub mod tests {
         });
     }
 
+    /// Only [DestroyAtomsPlugin] removes atoms, so the region needs it.
+    #[test]
+    #[should_panic(expected = "add DestroyAtomsPlugin before SimulationRegionPlugin")]
+    fn test_region_needs_destroy_atoms_plugin() {
+        App::new().add_plugins(SimulationRegionPlugin);
+    }
+
     #[test]
     fn test_region_tests_are_added() {
         let mut app = App::new();
-        app.add_plugins(SimulationRegionPlugin);
+        app.add_plugins((DestroyAtomsPlugin, SimulationRegionPlugin));
         let sampler_entity = app.world_mut().spawn(Atom).id();
         assert!(app.world().entity(sampler_entity).contains::<RegionTest>());
     }
@@ -190,7 +202,7 @@ pub mod tests {
     #[test]
     fn test_atoms_outside_region_are_removed() {
         let mut app = App::new();
-        app.add_plugins(SimulationRegionPlugin);
+        app.add_plugins((DestroyAtomsPlugin, SimulationRegionPlugin));
         app.world_mut().spawn((
             Position::default(),
             Sphere { radius: 1.0 },
@@ -228,7 +240,7 @@ pub mod tests {
     #[test]
     fn test_atoms_stay_without_inclusive_volumes() {
         let mut app = App::new();
-        app.add_plugins(SimulationRegionPlugin);
+        app.add_plugins((DestroyAtomsPlugin, SimulationRegionPlugin));
         app.world_mut().spawn((
             Position::default(),
             Sphere { radius: 1.0 },

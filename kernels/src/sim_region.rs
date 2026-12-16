@@ -116,12 +116,12 @@ pub struct RegionTest {
     pub within_exclusive: bool,
 }
 
-/// What the simulation volumes are, as a whole.
+/// What the simulation volumes are, taken together.
 #[gpu_component]
 #[derive(Clone, Copy, Resource, Default)]
-pub struct SimulationVolumes {
+pub struct WorldSimulationVolumeState {
     /// There is at least one inclusive volume, so atoms outside all of them leave.
-    pub any_inclusive: bool,
+    pub an_inclusive_volume_exists: bool,
 }
 
 /// Tests atoms against each simulation volume of shape `T`.
@@ -147,11 +147,11 @@ pub fn perform_region_tests<T: Volume + Component>(
 /// Asks for atoms to be removed if they are within an exclusive volume, or outside every inclusive one.
 #[per_atom]
 pub fn request_removal_outside_region(
-    volumes: Res<SimulationVolumes>,
+    volumes: Res<WorldSimulationVolumeState>,
     test: &RegionTest,
     removal: &mut RemovalRequested,
 ) {
-    if test.within_exclusive || (volumes.any_inclusive && !test.within_inclusive) {
+    if test.within_exclusive || (volumes.an_inclusive_volume_exists && !test.within_inclusive) {
         removal.0 = true;
     }
 }
