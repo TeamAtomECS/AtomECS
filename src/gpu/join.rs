@@ -4,6 +4,7 @@
 //! value. Joining copies the functions into one module, points their arguments at shared variables, and writes WGSL
 //! for the main function: it loads an atom's values, calls each function in turn (looping over lasers where needed),
 //! and stores what they wrote.
+use super::graph::Kind;
 use super::register_plan;
 use crate::record::{Condition, Key, Stage};
 use naga::{
@@ -202,8 +203,9 @@ pub struct Joined {
     pub written: Vec<Data>,
     /// Values of each atom that the kernel reads from memory
     pub loaded: Vec<Data>,
-    /// Values of each atom, linked or not, that the kernel writes but does not store, as nothing reads them later
-    pub dropped: Vec<Data>,
+    /// Values of each atom, linked or not, that the kernel writes but does not store, as their register scope is
+    /// [Kernel](super::graph::RegisterScope::Kernel)
+    pub kernel_scoped: Vec<Data>,
 }
 
 /// The numbers inside a struct, in order, as paths from a variable of that type.
@@ -228,8 +230,9 @@ pub struct Context<'a> {
     pub bits: &'a HashMap<TypeId, u32>,
     /// Linked values already written in this step, by an earlier kernel
     pub earlier: &'a HashSet<Data>,
-    /// Values of atoms, linked or not, that something may read after this kernel, so are stored
-    pub keep: &'a BTreeSet<Data>,
+    /// Values of atoms, linked or not, whose register scope at the end of the kernel is
+    /// [Persisted](super::graph::RegisterScope::Persisted): something may read them later, so they are stored.
+    pub persisted: &'a BTreeSet<Data>,
 }
 
 type Functions = HashMap<Handle<naga::Function>, Handle<naga::Function>>;
@@ -539,17 +542,27 @@ impl Library {
         );
 
         // What must be loaded for each atom, and what must be stored
-        let uses: Vec<_> = (0..stages.len())
-            .map(|i| register_plan::Uses {
-                values: access(i).filter(|x| is(&x.0, atom)).collect(),
-                clear: stages[i].clear,
+        let functions: Vec<_> = (0..stages.len())
+            .map(|i| register_plan::FunctionUses {
+                kind: match stages[i].clear {
+                    true => Kind::ClearValues,
+                    false => Kind::PerAtomGpu,
+                },
+                values: access(i)
+                    .filter(|x| is(&x.0, atom))
+                    .map(|(value, reads, writes)| register_plan::ValueUse {
+                        value,
+                        reads,
+                        writes,
+                    })
+                    .collect(),
             })
             .collect();
         let register_plan::Plan {
             load,
             store,
-            mut dropped,
-        } = register_plan::plan(&uses, cx.keep);
+            mut kernel_scoped,
+        } = register_plan::plan(&functions, cx.persisted);
         let mut written: BTreeSet<Data> = store.keys().copied().collect();
         for d in load.union(&written) {
             bind(
@@ -720,7 +733,7 @@ impl Library {
                     in_array.insert(d);
                     body += &format!("    arr_{0}[j] = {0};\n", name(&d));
                 }
-                if cx.keep.contains(&d) {
+                if cx.persisted.contains(&d) {
                     bind(
                         Buf::Data(d),
                         format!("buf_{}", name(&d)),
@@ -733,10 +746,10 @@ impl Library {
                         limit.unwrap()
                     );
                 }
-                if cx.keep.contains(&d) {
+                if cx.persisted.contains(&d) {
                     written.insert(d);
                 } else {
-                    dropped.insert(d);
+                    kernel_scoped.insert(d);
                 }
                 known.insert(d);
             }
@@ -766,7 +779,7 @@ impl Library {
             bufs,
             loaded: load.into_iter().collect(),
             written: written.into_iter().collect(),
-            dropped: dropped.into_iter().collect(),
+            kernel_scoped: kernel_scoped.into_iter().collect(),
         }
     }
 }

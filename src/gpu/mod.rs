@@ -45,8 +45,8 @@ mod sync;
 use crate::record::{slot, Column, GpuQueue, Key, Op, Stage};
 use bevy::ecs::component::ComponentId;
 use bevy::prelude::*;
-use graph::At;
 pub use graph::GpuGraph;
+use graph::{KernelEnd, PerAtomValueKind, RegisterScope};
 use join::{data, Buf, Context, Data, Joined, Library, HAS_WORDS};
 use std::any::TypeId;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -95,7 +95,7 @@ impl Plugin for GpuPlugin {
 
 /// Copies everything that the GPU has changed into Bevy. For use outside systems, such as after `app.update()`.
 pub fn sync(world: &mut World) {
-    sync::sync(world, At::Outside, &[], &[], true, false);
+    sync::sync(world, KernelEnd::OutsideSchedule, &[], &[], true, false);
 }
 
 struct Kernel {
@@ -392,23 +392,23 @@ impl Gpu {
             .is_some_and(|id| w.get_entity(e).is_ok_and(|e| e.contains_id(id)))
     }
 
-    /// Dispatches everything recorded, in order. `at`: where in the step.
-    fn flush(&mut self, w: &mut World, at: At) {
+    /// Dispatches everything recorded, in order. `kernel_end`: where in the step the last kernel ends.
+    fn flush(&mut self, w: &mut World, kernel_end: KernelEnd) {
         let t = std::time::Instant::now();
-        self.flush_inner(w, at);
+        self.flush_inner(w, kernel_end);
         self.counts.flushing += t.elapsed();
     }
 
-    /// A CPU system, or the user, may look at the value.
-    fn on_cpu(&self, w: &World, d: &Data) -> bool {
-        let cpu = self.columns[d].info.cpu;
+    /// A CPU system, or the user through [GpuPlugin::read_on_cpu], may read the value.
+    fn may_be_read_on_cpu(&self, w: &World, value: &Data) -> bool {
+        let cpu = self.columns[value].info.cpu;
         self.read_on_cpu.contains(&cpu)
             || w.components()
                 .get_id(cpu)
-                .is_some_and(|c| self.graph.on_cpu(c))
+                .is_some_and(|c| self.graph.may_be_read_on_cpu(c))
     }
 
-    fn flush_inner(&mut self, w: &mut World, at: At) {
+    fn flush_inner(&mut self, w: &mut World, kernel_end: KernelEnd) {
         let ops = canonical(std::mem::take(
             w.resource_mut::<GpuQueue>().ops.get_mut().unwrap(),
         ));
@@ -418,15 +418,16 @@ impl Gpu {
                 self.learn(w, s);
             }
         }
-        // What the function of each op uses. A kernel that ends before later ones keeps it for them.
-        let uses: Vec<Vec<Data>> = ops
+        // The values that the function of each op uses. A kernel that ends before later functions of this flush keeps
+        // them for those functions.
+        let values_used_by_op: Vec<Vec<Data>> = ops
             .iter()
             .map(|o| match o {
                 Op::Stage(s) => (0..s.args.len()).map(|a| data(s, a)).collect(),
                 _ => vec![],
             })
             .collect();
-        let mut here: usize;
+        let mut next_op_index: usize;
         // Changes to atoms since the last function
         let mut changes = Changes::default();
         let mut chunk: Vec<Stage> = vec![];
@@ -435,15 +436,19 @@ impl Gpu {
         macro_rules! dispatch {
             () => {
                 if !chunk.is_empty() {
-                    let later: BTreeSet<Data> = uses[here..].iter().flatten().copied().collect();
-                    self.dispatch(w, &chunk, at, &later);
+                    let used_later: BTreeSet<Data> = values_used_by_op[next_op_index..]
+                        .iter()
+                        .flatten()
+                        .copied()
+                        .collect();
+                    self.dispatch(w, &chunk, kernel_end, &used_later);
                     chunk.clear();
                     seen.clear();
                 }
             };
         }
-        for (i, op) in ops.into_iter().enumerate() {
-            here = i;
+        for (op_index, op) in ops.into_iter().enumerate() {
+            next_op_index = op_index;
             match op {
                 Op::Stage(s) => {
                     self.change(w, &mut changes);
@@ -521,10 +526,10 @@ impl Gpu {
                 _ => {}
             }
         }
-        here = uses.len();
+        next_op_index = values_used_by_op.len();
         dispatch!();
         self.change(w, &mut changes);
-        if at == At::End {
+        if kernel_end == KernelEnd::EndOfStep {
             // Linked values start again in each step.
             let linked: Vec<Data> = self
                 .columns
@@ -533,7 +538,7 @@ impl Gpu {
                 .copied()
                 .collect();
             for d in linked {
-                let gone = self.earlier.remove(&d) && !self.on_cpu(w, &d);
+                let gone = self.earlier.remove(&d) && !self.may_be_read_on_cpu(w, &d);
                 let c = self.columns.get_mut(&d).unwrap();
                 if gone || c.newer == Newer::Nowhere {
                     c.newer = Newer::Neither;
@@ -575,6 +580,16 @@ impl Gpu {
                 }
             }
             let d = data(s, i);
+            let value_kind = match d.0 {
+                Key::Atom(_) => Some(PerAtomValueKind::Atom),
+                Key::Linked(_) => Some(PerAtomValueKind::Linked),
+                _ => None,
+            };
+            if let (Some(info), Some(value_kind)) = (a.column, value_kind) {
+                if let Some(c) = w.components().get_id(info.cpu) {
+                    self.graph.record_value_kind(c, value_kind);
+                }
+            }
             if let (Some(info), false) = (a.column, self.columns.contains_key(&d)) {
                 self.columns.insert(
                     d,
@@ -658,7 +673,7 @@ impl Gpu {
                         && c.size > 0
                         && (matches!(d.0, Key::Atom(_))
                             || self.earlier.contains(d)
-                            || self.on_cpu(w, d))
+                            || self.may_be_read_on_cpu(w, d))
                 })
                 .filter_map(|(_, c)| c.buf.clone().map(|b| (b, c.info, c.size)))
                 .collect();
@@ -714,15 +729,22 @@ impl Gpu {
         }
     }
 
-    /// `at`: where in the step the kernel ends. `later`: what functions use that will be dispatched before then.
-    fn dispatch(&mut self, w: &mut World, stages: &[Stage], at: At, later: &BTreeSet<Data>) {
+    /// `kernel_end`: where in the step the kernel ends. `used_later`: values that functions use which will be
+    /// dispatched in later kernels before then.
+    fn dispatch(
+        &mut self,
+        w: &mut World,
+        stages: &[Stage],
+        kernel_end: KernelEnd,
+        used_later: &BTreeSet<Data>,
+    ) {
         if self.slots.is_empty() {
             return;
         }
         let mut earlier: Vec<_> = self.earlier.iter().copied().collect();
         earlier.sort();
         // Values of atoms that something may read after this kernel
-        let mut keep = BTreeSet::new();
+        let mut persisted = BTreeSet::new();
         for s in stages {
             for (i, a) in s.args.iter().enumerate() {
                 let d = data(s, i);
@@ -736,19 +758,20 @@ impl Gpu {
                         c.name
                     );
                 }
-                let linked = matches!(d.0, Key::Linked(_));
-                if later.contains(&d)
+                let scope = match w.components().get_id(c.cpu) {
+                    Some(id) => self.graph.get_scope_of_register(kernel_end, id),
+                    None => RegisterScope::Persisted,
+                };
+                if used_later.contains(&d)
                     || self.read_on_cpu.contains(&c.cpu)
-                    || w.components()
-                        .get_id(c.cpu)
-                        .is_none_or(|id| self.graph.read_after(at, id, linked))
+                    || scope == RegisterScope::Persisted
                 {
-                    keep.insert(d);
+                    persisted.insert(d);
                 }
             }
         }
         let key = format!(
-            "{:?} {earlier:?} {keep:?} {:?}",
+            "{:?} {earlier:?} {persisted:?} {:?}",
             stages
                 .iter()
                 .map(|s| (
@@ -769,7 +792,7 @@ impl Gpu {
                     &Context {
                         bits: &self.bits,
                         earlier: &self.earlier,
-                        keep: &keep,
+                        persisted: &persisted,
                     },
                 );
                 if let Ok(dir) = std::env::var("ATOMECS_GPU_WGSL") {
@@ -889,7 +912,7 @@ impl Gpu {
                 self.earlier.insert(*d);
             }
         }
-        for d in &kernel.joined.dropped {
+        for d in &kernel.joined.kernel_scoped {
             self.columns.get_mut(d).unwrap().newer = Newer::Nowhere;
         }
     }
