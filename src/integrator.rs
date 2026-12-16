@@ -2,7 +2,6 @@
 
 use crate::atom::*;
 use crate::constant;
-use crate::initiate::{InitiateSet, NewlyCreated};
 use crate::clear::clear_values;
 use crate::schedule::configure_simulation_sets;
 use bevy::ecs::batching::BatchingStrategy;
@@ -80,16 +79,6 @@ pub(crate) fn velocity_verlet_integrate_velocity(
         });
 }
 
-/// Adds [OldForce] components to [NewlyCreated] atoms.
-fn add_old_force_to_new_atoms(
-    mut commands: Commands,
-    query: Query<Entity, (With<NewlyCreated>, Without<OldForce>)>,
-) {
-    for ent in query.iter() {
-        commands.entity(ent).insert(OldForce::default());
-    }
-}
-
 /// Stores the value of the force calculation from the previous frame.
 #[derive(Component, Default)]
 pub struct OldForce(Force);
@@ -107,6 +96,7 @@ impl Plugin for IntegrationPlugin {
         app.world_mut().insert_resource(AtomECSBatchStrategy::default());
         app.world_mut().insert_resource(Step::default());
         app.world_mut().insert_resource(Timestep::default());
+        app.register_required_components::<Atom, OldForce>();
         // The two halves of the integrator sandwich the systems which add to `Force`, see `SimulationSet::Forces`.
         configure_simulation_sets(app);
         app.add_systems(Update, (
@@ -115,7 +105,6 @@ impl Plugin for IntegrationPlugin {
             clear_values::<Force>
                 .in_set(IntegrationSet::BeginIntegration)
                 .after(velocity_verlet_integrate_position),
-            add_old_force_to_new_atoms.in_set(InitiateSet::AttachToNewlyCreated),
             velocity_verlet_integrate_velocity.in_set(IntegrationSet::EndIntegration),
         ));
     }
@@ -132,8 +121,7 @@ pub mod tests {
         let mut app = App::new();
         app.add_plugins(IntegrationPlugin);
 
-        let test_entity = app.world_mut().spawn(NewlyCreated).id();
-        app.update();
+        let test_entity = app.world_mut().spawn(Atom).id();
         assert!(
             app.world().entity(test_entity).contains::<OldForce>(),
             "OldForce component not added to test entity."

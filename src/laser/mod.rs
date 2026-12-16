@@ -7,28 +7,11 @@ pub mod index;
 pub mod intensity;
 pub mod intensity_gradient;
 
-use crate::initiate::NewlyCreated;
+use crate::atom::Atom;
 use crate::schedule::configure_simulation_sets;
 use bevy::prelude::*;
 
 pub const DEFAULT_BEAM_LIMIT: usize = 16;
-
-/// Attaches components used for laser calculations to [NewlyCreated] entities.
-fn attach_laser_components_to_newly_created_atoms<const N: usize>(
-    mut commands: Commands,
-    query: Query<Entity, With<NewlyCreated>>,
-) {
-    for ent in query.iter() {
-        commands
-            .entity(ent)
-            .insert(intensity::LaserIntensitySamplers {
-                contents: [intensity::LaserIntensitySampler::default(); N],
-            })
-            .insert(intensity_gradient::LaserIntensityGradientSamplers {
-                contents: [intensity_gradient::LaserIntensityGradientSampler::default(); N],
-            });
-    }
-}
 
 /// Indicates that a laser should be included for intensity calculations.
 #[derive(Component)]
@@ -67,10 +50,16 @@ impl<const N: usize> Plugin for LaserPlugin<N> {
             )
                 .in_set(LaserSystemsSet::Set),
         );
-        app.add_systems(
-            Update,
-            attach_laser_components_to_newly_created_atoms::<N>
-                .in_set(crate::initiate::InitiateSet::AttachToNewlyCreated),
+        // Every atom samples the intensity of each beam at its position.
+        app.register_required_components_with::<Atom, intensity::LaserIntensitySamplers<N>>(|| {
+            intensity::LaserIntensitySamplers {
+                contents: [intensity::LaserIntensitySampler::default(); N],
+            }
+        });
+        app.register_required_components_with::<Atom, intensity_gradient::LaserIntensityGradientSamplers<N>>(
+            || intensity_gradient::LaserIntensityGradientSamplers {
+                contents: [intensity_gradient::LaserIntensityGradientSampler::default(); N],
+            },
         );
     }
 }
@@ -102,8 +91,7 @@ pub mod tests {
         app.insert_resource(AtomECSBatchStrategy::default());
         app.add_plugins(LaserPlugin::<LASER_SIZE>);
 
-        let test_entity = app.world_mut().spawn(NewlyCreated).id();
-        app.update();
+        let test_entity = app.world_mut().spawn(Atom).id();
         assert!(app
             .world()
             .entity(test_entity)
