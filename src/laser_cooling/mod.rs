@@ -1,6 +1,5 @@
 //! A module that implements systems and components for calculating optical scattering forces in AtomECS.
 
-use crate::initiate::NewlyCreated;
 use crate::ramp::Lerp;
 use crate::schedule::{configure_simulation_sets, SimulationSet};
 use crate::{constant, laser::LaserPlugin};
@@ -107,42 +106,44 @@ pub fn attach_components_to_cooling_lasers(
     }
 }
 
-/// A system which attaches components required for optical scattering force calculation to newly created atoms.
+/// Makes atoms of the species `T` carry the components used to calculate the scattering force on them.
 ///
-/// They are recognized as newly created if they are associated with
-/// the `NewlyCreated` component.
-pub fn attach_components_to_newly_created_atoms<const N: usize, T>(
-    query: Query<Entity, (With<NewlyCreated>, With<T>)>,
-    mut commands: Commands,
-) where
+/// Bevy adds required components when an atom gets `T`, unless it already has them, so an atom may be created with
+/// its transition already disabled.
+fn require_components_for_species<T, const N: usize>(app: &mut App)
+where
     T: TransitionComponent,
 {
-    for entity in query.iter() {
-        commands
-            .entity(entity)
-            .insert(doppler::DopplerShiftSamplers {
-                contents: [doppler::DopplerShiftSampler::default(); N],
-            })
-            .insert(sampler::LaserDetuningSamplers::<T, N> {
-                contents: [sampler::LaserDetuningSampler::default(); N],
-            })
-            .insert(rate::RateCoefficients {
-                contents: [rate::RateCoefficient::<T>::default(); N],
-            })
-            // Atoms may be created with the transition already disabled.
-            .insert_if_new(transition::TransitionStatus::<T>::default())
-            .insert(twolevel::TwoLevelPopulation::<T>::default())
-            .insert(photons_scattered::TotalPhotonsScattered::<T>::default())
-            .insert(photons_scattered::ExpectedPhotonsScatteredVector::<T, N> {
-                contents: [photons_scattered::ExpectedPhotonsScattered::default(); N],
-            })
-            .insert(photons_scattered::ActualPhotonsScatteredVector::<T, N> {
-                contents: [photons_scattered::ActualPhotonsScattered::default(); N],
-            })
-            .insert(sampler_masks::CoolingLaserSamplerMasks {
-                contents: [sampler_masks::CoolingLaserSamplerMask::default(); N],
-            });
-    }
+    app.register_required_components_with::<T, doppler::DopplerShiftSamplers<N>>(|| doppler::DopplerShiftSamplers {
+        contents: [doppler::DopplerShiftSampler::default(); N],
+    });
+    app.register_required_components_with::<T, sampler::LaserDetuningSamplers<T, N>>(|| {
+        sampler::LaserDetuningSamplers {
+            contents: [sampler::LaserDetuningSampler::default(); N],
+        }
+    });
+    app.register_required_components_with::<T, rate::RateCoefficients<T, N>>(|| rate::RateCoefficients {
+        contents: [rate::RateCoefficient::<T>::default(); N],
+    });
+    app.register_required_components::<T, transition::TransitionStatus<T>>();
+    app.register_required_components::<T, twolevel::TwoLevelPopulation<T>>();
+    app.register_required_components::<T, photons_scattered::TotalPhotonsScattered<T>>();
+    app.register_required_components_with::<T, photons_scattered::ExpectedPhotonsScatteredVector<T, N>>(|| {
+        photons_scattered::ExpectedPhotonsScatteredVector {
+            contents: [photons_scattered::ExpectedPhotonsScattered::default(); N],
+        }
+    });
+    app.register_required_components_with::<T, photons_scattered::ActualPhotonsScatteredVector<T, N>>(|| {
+        photons_scattered::ActualPhotonsScatteredVector {
+            contents: [photons_scattered::ActualPhotonsScattered::default(); N],
+        }
+    });
+    app.register_required_components_with::<T, sampler_masks::CoolingLaserSamplerMasks<N>>(|| {
+        sampler_masks::CoolingLaserSamplerMasks {
+            contents: [sampler_masks::CoolingLaserSamplerMask::default(); N],
+        }
+    });
+    app.register_required_components::<T, zeeman::ZeemanShiftSampler<T>>();
 }
 
 #[derive(PartialEq, Clone, Hash, Debug, Eq, SystemSet)]
@@ -192,14 +193,7 @@ where
                 SpeciesSet::Forces.ambiguous_with(SpeciesSet::Forces),
             ),
         );
-        app.add_systems(
-            Update,
-            (
-                attach_components_to_newly_created_atoms::<N, T>,
-                zeeman::attach_zeeman_shift_samplers_to_newly_created_atoms::<T>,
-            )
-                .in_set(crate::initiate::InitiateSet::AttachToNewlyCreated),
-        );
+        require_components_for_species::<T, N>(app);
         // Configure cooling lasers in `Initialise`, so they carry `RequiresIntensityCalculation` and
         // `LaserIndex` before the systems that sample laser intensity read them.
         app.add_systems(
@@ -263,7 +257,7 @@ where
 #[cfg(test)]
 pub mod tests {
 
-    use crate::{laser::index::LaserIndex, species::Rubidium87_780D2};
+    use crate::{atom::Atom, laser::index::LaserIndex, species::Rubidium87_780D2};
 
     use super::*;
     use assert_approx_eq::assert_approx_eq;
@@ -284,6 +278,36 @@ pub mod tests {
         app.update();
 
         assert!(app.world().entity(test_entity).contains::<LaserIndex>());
+    }
+
+    /// Atoms of a cooled species carry its components as soon as they are made, and keep a transition that was
+    /// disabled when they were made.
+    #[test]
+    fn test_species_requires_components() {
+        use crate::species::Strontium88_461;
+        let mut app = App::new();
+        app.add_plugins(LaserPlugin::<4>);
+        app.add_plugins(LaserCoolingPlugin::<Strontium88_461, 4>::default());
+        let atom = app.world_mut().spawn((Atom, Strontium88_461)).id();
+        let disabled = app
+            .world_mut()
+            .spawn((Atom, Strontium88_461, transition::TransitionStatus::<Strontium88_461>::new(false)))
+            .id();
+        let entity = app.world().entity(atom);
+        assert!(entity.contains::<zeeman::ZeemanShiftSampler<Strontium88_461>>());
+        assert!(entity.contains::<sampler::LaserDetuningSamplers<Strontium88_461, 4>>());
+        assert!(entity.contains::<photons_scattered::ActualPhotonsScatteredVector<Strontium88_461, 4>>());
+        assert!(entity.contains::<sampler_masks::CoolingLaserSamplerMasks<4>>());
+        assert!(entity.get::<transition::TransitionStatus<Strontium88_461>>().unwrap().enabled);
+        assert!(!app
+            .world()
+            .entity(disabled)
+            .get::<transition::TransitionStatus<Strontium88_461>>()
+            .unwrap()
+            .enabled);
+        // Other species are not given them.
+        let other = app.world_mut().spawn((Atom, Rubidium87_780D2)).id();
+        assert!(!app.world().entity(other).contains::<zeeman::ZeemanShiftSampler<Strontium88_461>>());
     }
 
     #[test]

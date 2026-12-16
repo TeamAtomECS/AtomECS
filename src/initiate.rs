@@ -1,28 +1,34 @@
 //! A module responsible for initiating newly created atoms.
 //!
-//! When new atoms are added to the simulation, a [NewlyCreated](struct.NewlyCreated.html)
-//! component is attached. This provides a signal that modules can use to identify which
-//! atoms are new, and thus to attach any required components. For instance, the `magnetics`
-//! module attaches a [MagneticFieldSampler](struct.MagneticFieldSampler.html) to new atoms
-//! so that the `magnetics` systems can calculate fields at each atom's location.
+//! When new atoms are added to the simulation, a [NewlyCreated] component is attached. This
+//! provides a signal that systems can use to identify which atoms are new, for example to log
+//! them or to give them components with values that depend on the atom.
 //!
-//! This module defines the [NewlyCreated](struct.NewlyCreated.html) component, and also the
-//! system responsible for cleaning up these components each integration step.
+//! Components that every atom needs, with default values, are instead declared as required
+//! components by the plugins that use them, so that Bevy adds them when the atom is made. For
+//! instance, the `magnetics` module requires a
+//! [MagneticFieldSampler](crate::magnetic::MagneticFieldSampler) on every
+//! [Atom](crate::atom::Atom), so that the `magnetics` systems can calculate fields at each atom's
+//! location.
+//!
+//! This module defines the [NewlyCreated] component, and also the system responsible for
+//! cleaning up these components each integration step.
 
 use crate::schedule::{configure_simulation_sets, SimulationSet};
 use bevy::prelude::*;
 
 /// A marker component that indicates an entity has been created within the last frame.
 ///
-/// The main use of this component is to allow different modules to identify when an atom has been created and to attach any appropriate components required.
-/// For instance, a [NewlyCreated] atom could have a field sampler added to it so that magnetic systems will be able to calculate fields at the atom's position.
+/// It lets systems identify atoms created since the last step, for example to log them, or to give them components with
+/// values that depend on the atom. Components that every atom needs with default values are required components of
+/// [Atom](crate::atom::Atom) or of the atom's species instead, and are present from the moment the atom is made.
 #[derive(Component, Default)]
 pub struct NewlyCreated;
 
 /// Removes [NewlyCreated] marker components from atoms.
 ///
-/// The marker is originally added to atoms when they are first added to the simulation, which allows other Systems
-/// to add any required components to atoms.
+/// The marker is originally added to atoms when they are first added to the simulation, which allows other systems
+/// to identify them.
 ///
 /// ## When does this system run?
 ///
@@ -40,10 +46,11 @@ fn deflag_new_atoms(mut commands: Commands, query: Query<Entity, With<NewlyCreat
 /// System set, in the [`Update`] schedule, for systems that attach per-atom
 /// components to [NewlyCreated] atoms.
 ///
-/// Any system that reads the [NewlyCreated] marker to attach components (e.g. the sampler components
-/// added by the `magnetic`, `laser`, `laser_cooling` and `sim_region` modules) should be registered
-/// in this set. It is part of [`SimulationSet::Initialise`], and [`deflag_new_atoms`] is ordered
-/// after it, so the attachment always happens before the marker is removed.
+/// Any system that reads the [NewlyCreated] marker to attach components should be registered in
+/// this set. It is part of [`SimulationSet::Initialise`], and [`deflag_new_atoms`] is ordered
+/// after it, so the attachment always happens before the marker is removed. Components with
+/// default values are better declared as required components, as the `magnetic`, `laser`,
+/// `laser_cooling` and `sim_region` modules do for their samplers.
 #[derive(PartialEq, Clone, Hash, Debug, Eq, SystemSet)]
 pub enum InitiateSet {
     /// Systems that attach per-atom components to [NewlyCreated] atoms.

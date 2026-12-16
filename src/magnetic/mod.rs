@@ -5,7 +5,7 @@ use nalgebra::{Matrix3, Vector3};
 
 use crate::{
     gravity::apply_gravitational_forces,
-    initiate::NewlyCreated,
+    atom::Atom,
     clear::{clear_values, Clearable},
     integrator::AtomECSBatchStrategy,
     schedule::{configure_simulation_sets, SimulationSet},
@@ -104,19 +104,6 @@ pub(crate) fn calculate_magnetic_field_magnitude_gradient(
         });
 }
 
-/// Attachs the MagneticFieldSampler component to newly created atoms.
-/// This allows other magnetic Systems to interact with the atom, eg to calculate fields at their location.
-fn attach_field_samplers_to_new_atoms(
-    query: Query<Entity, (With<NewlyCreated>, Without<MagneticFieldSampler>)>,
-    mut commands: Commands,
-) {
-    for entity in query.iter() {
-        commands
-            .entity(entity)
-            .insert(MagneticFieldSampler::default());
-    }
-}
-
 #[derive(PartialEq, Clone, Hash, Debug, Eq, SystemSet)]
 pub enum MagneticSystemsSet {
     Set,
@@ -162,11 +149,8 @@ impl Plugin for MagneticsPlugin {
             )
                 .in_set(MagneticSystemsSet::Set),
         );
-        app.add_systems(
-            Update,
-            attach_field_samplers_to_new_atoms
-                .in_set(crate::initiate::InitiateSet::AttachToNewlyCreated),
-        );
+        // Every atom samples the field at its position.
+        app.register_required_components::<Atom, MagneticFieldSampler>();
     }
 }
 
@@ -218,16 +202,12 @@ pub mod tests {
         assert_eq!(sampler.field, Vector3::new(2.0 + 1.0, 1.0, -2.0));
     }
 
-    /// Tests that magnetic field samplers are added to newly created atoms.
+    /// Tests that atoms carry magnetic field samplers.
     #[test]
     fn test_field_samplers_are_added() {
         let mut app = App::new();
-        app.insert_resource(Step { n: 0 });
-        app.insert_resource(AtomECSBatchStrategy::default());
-        app.insert_resource(Timestep { delta: 1.0e-6 });
         app.add_plugins(MagneticsPlugin);
-        let sampler_entity = app.world_mut().spawn(NewlyCreated).id();
-        app.update();
+        let sampler_entity = app.world_mut().spawn(Atom).id();
         assert!(app
             .world()
             .entity(sampler_entity)

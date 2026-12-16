@@ -1,17 +1,14 @@
 //! Regression test for the `NewlyCreated` component-attachment race.
 //!
-//! Systems that attach per-atom samplers to `NewlyCreated` atoms must run before
-//! `deflag_new_atoms` removes the marker. If one runs after, its `With<NewlyCreated>` query does
-//! not match and the component is silently never attached, leaving atoms without, e.g.,
-//! `MagneticFieldSampler` or `ZeemanShiftSampler`, and hence feeling no force.
+//! Atoms used to be given their per-atom samplers by systems that looked for `NewlyCreated` atoms, which had to run
+//! before `deflag_new_atoms` removed the marker. If one ran after, the component was silently never attached, leaving
+//! atoms without, e.g., `MagneticFieldSampler` or `ZeemanShiftSampler`, and hence feeling no force.
 //!
-//! Registering every attach system in [`crate::initiate::InitiateSet::AttachToNewlyCreated`] is
-//! what guarantees the ordering. The first test builds the full plugin stack under several schedule
-//! perturbations (extra `Commands` systems reshuffle the topological sort) and asserts that every
-//! newly created atom receives both samplers in each case.
+//! Plugins now declare these samplers as required components, so Bevy adds them when the atom is made. The first test
+//! builds the full plugin stack under several schedule perturbations (extra `Commands` systems reshuffle the
+//! topological sort) and asserts that every newly created atom has both samplers in each case.
 //!
-//! The second test covers atoms created by an oven *during* a step. If these become visible before
-//! `deflag_new_atoms` runs in that step, they lose the marker without being given any samplers.
+//! The second test covers atoms created by an oven *during* a step: they must have every sampler at once.
 
 #[cfg(test)]
 mod tests {
@@ -103,8 +100,8 @@ mod tests {
             );
         }
     }
-    /// Atoms created by an oven must receive all samplers in the step after their creation, even if
-    /// other systems make the new atoms visible in the middle of a step.
+    /// Atoms created by an oven must have all samplers as soon as they exist, even if other systems make the new atoms
+    /// visible in the middle of a step.
     #[test]
     fn oven_atoms_receive_all_samplers() {
         let mut sim = build_simulation();
@@ -143,8 +140,7 @@ mod tests {
                 Has<ZeemanShiftSampler<Strontium88_461>>,
             ), With<Atom>>();
             for (is_new, has_field, has_zeeman) in atoms.iter(sim.world()) {
-                // Atoms of this step are still new, all others are ready to be simulated.
-                assert_eq!((has_field, has_zeeman), (!is_new, !is_new), "step {}", step);
+                assert_eq!((has_field, has_zeeman), (true, true), "step {}", step);
                 if is_new {
                     new += 1;
                 } else {

@@ -2,7 +2,6 @@
 use std::marker::PhantomData;
 
 use crate::constant::HBAR;
-use crate::initiate::NewlyCreated;
 use crate::integrator::AtomECSBatchStrategy;
 use crate::magnetic::MagneticFieldSampler;
 use bevy::prelude::*;
@@ -38,20 +37,6 @@ where
             sigma_pi: f64::NAN,
             phantom: PhantomData,
         }
-    }
-}
-
-/// Attaches the [ZeemanShifSampler] component to newly created atoms.
-pub fn attach_zeeman_shift_samplers_to_newly_created_atoms<T>(
-    query: Query<Entity, (With<NewlyCreated>, With<T>)>,
-    mut commands: Commands,
-) where
-    T: TransitionComponent,
-{
-    for entity in query.iter() {
-        commands
-            .entity(entity)
-            .insert(ZeemanShiftSampler::<T>::default());
     }
 }
 
@@ -123,20 +108,5 @@ pub mod tests {
             Strontium88_461::muz() / HBAR * 1.0,
             1e-5_f64
         );
-    }
-
-    #[test]
-    fn test_attach_zeeman_sampler_to_newly_created_atoms() {
-        let mut app = App::new();
-        app.insert_resource(AtomECSBatchStrategy::default());
-        let atom = app.world_mut().spawn(NewlyCreated).insert(Strontium88_461).id();
-
-        app.add_systems(Update, attach_zeeman_shift_samplers_to_newly_created_atoms::<Strontium88_461>);
-        app.update();
-
-        assert!(app
-            .world()
-            .entity(atom)
-            .contains::<ZeemanShiftSampler<Strontium88_461>>());
     }
 }
