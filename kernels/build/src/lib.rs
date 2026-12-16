@@ -235,13 +235,3 @@ fn fnv(bytes: &[u8]) -> String {
     }
     format!("{hash:016x}")
 }
-
-fn collect_files(path: &Path, files: &mut Vec<PathBuf>) {
-    if path.is_dir() {
-        for entry in std::fs::read_dir(path).unwrap() {
-            collect_files(&entry.unwrap().path(), files);
-        }
-    } else if path.is_file() {
-        files.push(path.to_path_buf());
-    }
-}

@@ -1,8 +1,15 @@
-//! Benchmark simulation as a reference for AtomECS performance.
+//! Benchmark simulation as a reference for AtomECS performance: rubidium atoms in a magneto-optical trap.
+//!
+//! If `benchmark.json` exists, runs the [BenchmarkConfiguration] in it and writes the [BenchmarkResult] to
+//! `benchmark_result.txt`. Otherwise runs a set of benchmarks, on the CPU and the GPU, with one thread and with all of
+//! them, for 10k, 100k and 1M atoms, and prints a table of the results.
+//!
+//! The GPU runs need the `gpu` feature: `cargo run --release --features gpu --example benchmark`.
 
 extern crate atomecs as lib;
 extern crate nalgebra;
 
+use bevy::app::TaskPoolThreadAssignmentPolicy;
 use bevy::prelude::*;
 use lib::atom::{Atom, Force, Mass, Position, Velocity};
 use lib::initiate::NewlyCreated;
@@ -18,16 +25,21 @@ use nalgebra::Vector3;
 use rand_distr::{Distribution, Normal};
 use std::fs::read_to_string;
 use std::fs::File;
+use std::process::{Command, Stdio};
 use std::time::Instant;
 
 extern crate serde;
 use serde::{Deserialize, Serialize};
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct BenchmarkConfiguration {
+    /// The number of threads that run systems on the CPU
     pub n_threads: usize,
     pub n_atoms: i32,
+    /// The number of steps to time, after as many steps of warm-up
     pub n_steps: i32,
+    /// Whether to run on the GPU. `None` is the same as `false`: on the CPU.
+    pub gpu_accelerated: Option<bool>,
 }
 impl Default for BenchmarkConfiguration {
     fn default() -> Self {
@@ -35,48 +47,51 @@ impl Default for BenchmarkConfiguration {
             n_atoms: 10000,
             n_threads: 12,
             n_steps: 5000,
+            gpu_accelerated: None,
         }
     }
 }
-#[derive(Serialize)]
-pub struct SimulationOutput {
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug)]
+pub struct BenchmarkResult {
+    /// The time taken by the timed steps, after warm-up, in s
     pub time: f64,
 }
 
 const BEAM_NUMBER: usize = 6;
 
-fn main() {
-    //Load configuration if one exists.
-    let read_result = read_to_string("benchmark.json");
-    let configuration: BenchmarkConfiguration = match read_result {
-        Ok(json_str) => serde_json::from_str(&json_str).unwrap(),
-        Err(_) => BenchmarkConfiguration::default(),
-    };
+/// Runs `config.n_steps` steps of warm-up, then times `config.n_steps` steps, so that the time is that of steps in
+/// the steady state.
+pub fn benchmark(config: BenchmarkConfiguration) -> BenchmarkResult {
+    let gpu_accelerated = config.gpu_accelerated.unwrap_or(false);
 
     let mut app = App::new();
     app.add_plugins(LaserPlugin::<{ BEAM_NUMBER }>);
     app.add_plugins(LaserCoolingPlugin::<Rubidium87_780D2, { BEAM_NUMBER }>::default());
-    app.add_plugins(
-        DefaultPlugins.set(TaskPoolPlugin {
-            task_pool_options: TaskPoolOptions::with_num_threads(10),
-        }), // .set(LogPlugin {
-            //     level: Level::DEBUG,
-            //     filter: "bevy_core=trace".to_string(),
-            // }),
-    );
+    app.add_plugins(DefaultPlugins.set(TaskPoolPlugin {
+        task_pool_options: TaskPoolOptions {
+            // Exactly `n_threads` for systems. Bevy's other pools, for IO and async tasks, are idle.
+            compute: TaskPoolThreadAssignmentPolicy {
+                min_threads: config.n_threads,
+                max_threads: config.n_threads,
+                percent: 1.0,
+                on_thread_spawn: None,
+                on_thread_destroy: None,
+            },
+            ..default()
+        },
+    }));
     app.add_plugins(atomecs::integrator::IntegrationPlugin);
     app.add_plugins(atomecs::initiate::InitiatePlugin);
     app.add_plugins(atomecs::magnetic::MagneticsPlugin);
     app.add_plugins(atomecs::destructor::DestroyAtomsPlugin);
     app.add_plugins(atomecs::sim_region::SimulationRegionPlugin);
-    app.add_systems(
-        Update,
-        atomecs::output::console_output::console_output
-            .in_set(atomecs::schedule::SimulationSet::Output),
-    );
-    //app.add_startup_system(setup_world);
-
-    // TODO: Configure bevy compute pool size
+    if gpu_accelerated {
+        #[cfg(feature = "gpu")]
+        app.add_plugins(atomecs::gpu::GpuPlugin::default());
+        #[cfg(not(feature = "gpu"))]
+        panic!("`gpu_accelerated` needs the `gpu` feature: run with `--features gpu`");
+    }
 
     // Create magnetic field.
     app.world_mut()
@@ -90,79 +105,28 @@ fn main() {
     let power = 0.02;
     let radius = 66.7e-3 / (2.0_f64.sqrt());
     let beam_centre = Vector3::new(0.0, 0.0, 0.0);
-
-    app.world_mut()
-        .spawn(GaussianBeam {
-            intersection: beam_centre,
-            e_radius: radius,
-            power,
-            direction: Vector3::new(0.0, 0.0, 1.0),
-            rayleigh_range: f64::INFINITY,
-            ellipticity: 0.0,
-        })
-        .insert(CoolingLight::for_transition::<Rubidium87_780D2>(
-            detuning, -1,
-        ));
-    app.world_mut()
-        .spawn(GaussianBeam {
-            intersection: beam_centre,
-            e_radius: radius,
-            power,
-            direction: Vector3::new(0.0, 0.0, -1.0),
-            rayleigh_range: f64::INFINITY,
-            ellipticity: 0.0,
-        })
-        .insert(CoolingLight::for_transition::<Rubidium87_780D2>(
-            detuning, -1,
-        ));
-    app.world_mut()
-        .spawn(GaussianBeam {
-            intersection: beam_centre,
-            e_radius: radius,
-            power,
-            direction: Vector3::new(-1.0, 0.0, 0.0),
-            rayleigh_range: f64::INFINITY,
-            ellipticity: 0.0,
-        })
-        .insert(CoolingLight::for_transition::<Rubidium87_780D2>(
-            detuning, 1,
-        ));
-    app.world_mut()
-        .spawn(GaussianBeam {
-            intersection: beam_centre,
-            e_radius: radius,
-            power,
-            direction: Vector3::new(1.0, 0.0, 0.0),
-            rayleigh_range: f64::INFINITY,
-            ellipticity: 0.0,
-        })
-        .insert(CoolingLight::for_transition::<Rubidium87_780D2>(
-            detuning, 1,
-        ));
-    app.world_mut()
-        .spawn(GaussianBeam {
-            intersection: beam_centre,
-            e_radius: radius,
-            power,
-            direction: Vector3::new(0.0, 1.0, 0.0),
-            rayleigh_range: f64::INFINITY,
-            ellipticity: 0.0,
-        })
-        .insert(CoolingLight::for_transition::<Rubidium87_780D2>(
-            detuning, 1,
-        ));
-    app.world_mut()
-        .spawn(GaussianBeam {
-            intersection: beam_centre,
-            e_radius: radius,
-            power,
-            direction: Vector3::new(0.0, -1.0, 0.0),
-            rayleigh_range: f64::INFINITY,
-            ellipticity: 0.0,
-        })
-        .insert(CoolingLight::for_transition::<Rubidium87_780D2>(
-            detuning, 1,
-        ));
+    for (direction, polarization) in [
+        (Vector3::new(0.0, 0.0, 1.0), -1),
+        (Vector3::new(0.0, 0.0, -1.0), -1),
+        (Vector3::new(-1.0, 0.0, 0.0), 1),
+        (Vector3::new(1.0, 0.0, 0.0), 1),
+        (Vector3::new(0.0, 1.0, 0.0), 1),
+        (Vector3::new(0.0, -1.0, 0.0), 1),
+    ] {
+        app.world_mut()
+            .spawn(GaussianBeam {
+                intersection: beam_centre,
+                e_radius: radius,
+                power,
+                direction,
+                rayleigh_range: f64::INFINITY,
+                ellipticity: 0.0,
+            })
+            .insert(CoolingLight::for_transition::<Rubidium87_780D2>(
+                detuning,
+                polarization,
+            ));
+    }
 
     // Define timestep
     app.world_mut().insert_resource(Timestep { delta: 1.0e-6 });
@@ -172,7 +136,7 @@ fn main() {
     let mut rng = rand::rng();
 
     // Add atoms
-    for _ in 0..configuration.n_atoms {
+    for _ in 0..config.n_atoms {
         app.world_mut()
             .spawn(Position {
                 pos: Vector3::new(
@@ -198,27 +162,136 @@ fn main() {
     // Enable fluctuation options
     //  * Allow photon numbers to fluctuate.
     //  * Allow random force from emission of photons.
-    app.world_mut().insert_resource(EmissionForceOption::default());
+    app.world_mut()
+        .insert_resource(EmissionForceOption::default());
     app.world_mut()
         .insert_resource(ScatteringFluctuationsOption::default());
 
-    let loop_start = Instant::now();
-
-    // Run the simulation for a number of steps.
-    for _i in 0..configuration.n_steps {
+    for _ in 0..config.n_steps {
         app.update();
     }
+    wait_for_gpu(&mut app, gpu_accelerated);
 
-    println!(
-        "Simulation loop completed in {} ms.",
-        loop_start.elapsed().as_millis()
-    );
+    let loop_start = Instant::now();
+    for _ in 0..config.n_steps {
+        app.update();
+    }
+    wait_for_gpu(&mut app, gpu_accelerated);
 
-    serde_json::to_writer(
-        File::create("benchmark_result.txt").expect("Could not open output file."),
-        &SimulationOutput {
-            time: loop_start.elapsed().as_secs_f64(),
-        },
-    )
-    .expect("Could not write output file.");
+    BenchmarkResult {
+        time: loop_start.elapsed().as_secs_f64(),
+    }
+}
+
+/// Waits for the GPU to finish the steps given to it, so that they are timed.
+#[cfg(feature = "gpu")]
+fn wait_for_gpu(app: &mut App, gpu_accelerated: bool) {
+    if gpu_accelerated {
+        atomecs::gpu::sync(app.world_mut());
+    }
+}
+#[cfg(not(feature = "gpu"))]
+fn wait_for_gpu(_app: &mut App, _gpu_accelerated: bool) {}
+
+/// The argument that makes this program run one benchmark, given as JSON in the next argument, and print its result.
+const RUN_ONE: &str = "--run-one";
+/// Marks the line of output that holds the result of a benchmark run with [RUN_ONE].
+const RESULT_MARKER: &str = "benchmark result: ";
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() == 3 && args[1] == RUN_ONE {
+        let result = benchmark(serde_json::from_str(&args[2]).unwrap());
+        println!("{RESULT_MARKER}{}", serde_json::to_string(&result).unwrap());
+        return;
+    }
+    //Load configuration if one exists.
+    match read_to_string("benchmark.json") {
+        Ok(json_str) => {
+            let configuration: BenchmarkConfiguration = serde_json::from_str(&json_str).unwrap();
+            let result = benchmark(configuration);
+            println!(
+                "Simulation loop completed in {} ms.",
+                (result.time * 1e3) as u64
+            );
+            serde_json::to_writer(
+                File::create("benchmark_result.txt").expect("Could not open output file."),
+                &result,
+            )
+            .expect("Could not write output file.");
+        }
+        Err(_) => benchmark_table(),
+    }
+}
+
+/// Runs the benchmarks for each number of atoms, number of threads and backend, and prints a table of the results.
+fn benchmark_table() {
+    let max_threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let n_steps = 5000;
+    let header = [
+        "| Backend | Threads |     Atoms |  ms per step | ns per atom-step |",
+        "|---------|---------|-----------|--------------|------------------|",
+    ];
+    println!("Each benchmark runs {n_steps} steps of warm-up, then times {n_steps} steps.\n");
+    println!("{}\n{}", header[0], header[1]);
+    let mut rows = vec![];
+    for n_atoms in [10_000, 100_000, 1_000_000] {
+        for n_threads in [1, max_threads] {
+            for gpu_accelerated in [false, true] {
+                let backend = if gpu_accelerated { "GPU" } else { "CPU" };
+                let row = if gpu_accelerated && cfg!(not(feature = "gpu")) {
+                    format!("| {backend:<7} | {n_threads:>7} | {n_atoms:>9} | skipped: needs `--features gpu` |")
+                } else {
+                    match benchmark_in_new_process(BenchmarkConfiguration {
+                        n_threads,
+                        n_atoms,
+                        n_steps,
+                        gpu_accelerated: Some(gpu_accelerated),
+                    }) {
+                        Some(result) => {
+                            let per_step = result.time / n_steps as f64;
+                            format!(
+                                "| {backend:<7} | {n_threads:>7} | {n_atoms:>9} | {:>12.3} | {:>16.1} |",
+                                per_step * 1e3,
+                                per_step / n_atoms as f64 * 1e9,
+                            )
+                        }
+                        None => format!(
+                            "| {backend:<7} | {n_threads:>7} | {n_atoms:>9} | failed: see above |"
+                        ),
+                    }
+                };
+                println!("{row}");
+                rows.push(row);
+            }
+        }
+    }
+    // Again, together, as Bevy's logs may come between the rows above.
+    println!("\n{}\n{}", header[0], header[1]);
+    for row in rows {
+        println!("{row}");
+    }
+}
+
+/// Runs [benchmark] in a new process of this program. Bevy makes its pool of threads once in each process, so a
+/// process can only run benchmarks with one number of threads. `None` if the benchmark failed.
+fn benchmark_in_new_process(config: BenchmarkConfiguration) -> Option<BenchmarkResult> {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .arg(RUN_ONE)
+        .arg(serde_json::to_string(&config).unwrap())
+        .stderr(Stdio::inherit())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let result = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix(RESULT_MARKER))
+        .map(|json| serde_json::from_str(json).unwrap());
+    if result.is_none() {
+        eprintln!(
+            "The benchmark {config:?} failed ({}):\n{stdout}",
+            output.status
+        );
+    }
+    result
 }
