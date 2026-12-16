@@ -1,0 +1,19 @@
+[package]
+name = "custom_kernels"
+description = "An AtomECS simulation with physics of its own, on the GPU: a transition of caesium, and a harmonic trap."
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+atomecs = { path = "../..", features = ["gpu"] }
+custom_kernels_physics = { path = "kernels" }
+bevy = { version = "0.20.1", default-features = false }
+nalgebra = "0.33.2"
+
+[build-dependencies]
+atomecs-build = { path = "../../kernels/build" }
+
+# Its own workspace, apart from AtomECS's. `kernels` has one of its own too, as `cargo-gpu` builds it alone.
+[workspace]
+exclude = ["kernels"]

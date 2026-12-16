@@ -277,6 +277,7 @@ name = "atomecs"
 version = "0.8.1"
 dependencies = [
  "assert_approx_eq",
+ "atomecs-build",
  "atomecs-kernels",
  "bevy",
  "byteorder",
@@ -296,6 +297,13 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "wgpu",
+]
+
+[[package]]
+name = "atomecs-build"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

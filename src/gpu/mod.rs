@@ -18,7 +18,8 @@
 //! # Kernels
 //!
 //! The kernels of AtomECS are built in, for the transitions that come with it. A function or transition of your own
-//! needs kernels of its own: see `kernels/shaders` for how to build them, and give them to [GpuPlugin::with_kernels].
+//! needs kernels of its own, made in a crate of kernels and built by `atomecs_build` from your `build.rs`. Give them to
+//! [GpuPlugin::with_kernels] with [include_kernels](crate::include_kernels). `examples/custom_kernels` shows how.
 //!
 //! # Choosing a GPU
 //!
@@ -54,9 +55,9 @@ use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
 /// The kernels of AtomECS, compiled from `kernels/shaders`, for any GPU.
-pub const KERNELS: &[u8] = include_bytes!("atomecs.spv");
+pub const KERNELS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/atomecs.spv"));
 /// The same, built with `--capabilities Int64`, for GPUs with 64-bit integers. Random numbers are faster.
-pub const KERNELS_INT64: &[u8] = include_bytes!("atomecs_int64.spv");
+pub const KERNELS_INT64: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/atomecs_int64.spv"));
 
 /// Runs `#[per_atom]` systems on a GPU. See [crate::gpu].
 #[derive(Default)]
@@ -91,6 +92,19 @@ impl Plugin for GpuPlugin {
             schedule.add_build_pass(sync::SyncPass::default());
         });
     }
+}
+
+/// The kernels built by `atomecs_build::build_kernels` from the crate of kernels named `$name`, for
+/// [GpuPlugin::with_kernels].
+///
+/// ```ignore
+/// app.add_plugins(GpuPlugin::default().with_kernels(atomecs::include_kernels!("my_kernels")));
+/// ```
+#[macro_export]
+macro_rules! include_kernels {
+    ($name:literal) => {
+        include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")).to_vec()
+    };
 }
 
 /// Copies everything that the GPU has changed into Bevy. For use outside systems, such as after `app.update()`.

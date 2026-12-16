@@ -1,12 +1,11 @@
 //! The GPU kernels of AtomECS: one for each `#[per_atom]` function, and each transition it is used with.
 //!
-//! Build twice in this directory, as `atomecs` ships both:
+//! Built twice, as `atomecs` ships both: `src/gpu/atomecs.spv`, for any GPU, and `src/gpu/atomecs_int64.spv`, with the
+//! `int64` feature, for GPUs with 64-bit integers, on which random numbers are faster. `atomecs`'s `build.rs` builds
+//! them again whenever this crate, `kernels` or `macros` changes, and replaces the committed ones.
 //!
-//! - `cargo gpu build`, giving `src/gpu/atomecs.spv`, for any GPU;
-//! - `cargo gpu build --features int64 --capabilities Int64`, giving `src/gpu/atomecs_int64.spv`, for GPUs with 64-bit
-//!   integers, on which random numbers are faster.
-//!
-//! Kernels which a user's own functions or transitions need are made in the same way, in a crate of their own.
+//! Kernels which a user's own functions or transitions need are made in the same way, in a crate of their own: see
+//! `examples/custom_kernels`.
 #![cfg(target_arch = "spirv")]
 #![no_std]
 
@@ -84,66 +83,7 @@ pub mod common {
     }
 }
 
-/// Makes the kernels of one transition.
-macro_rules! transition {
-    ($name:ident, $t:ident) => {
-        pub mod $name {
-            use atomecs::atom::*;
-            use atomecs::clear::*;
-            use atomecs::integrator::*;
-            use atomecs::laser::gaussian::*;
-            use atomecs::laser::intensity::*;
-            use atomecs::laser_cooling::doppler::*;
-            use atomecs::laser_cooling::force::*;
-            use atomecs::laser_cooling::photons_scattered::*;
-            use atomecs::laser_cooling::rate::*;
-            use atomecs::laser_cooling::repump::*;
-            use atomecs::laser_cooling::sampler::*;
-            use atomecs::laser_cooling::transition::*;
-            use atomecs::laser_cooling::twolevel::*;
-            use atomecs::laser_cooling::zeeman::*;
-            use atomecs::laser_cooling::*;
-            use atomecs::magnetic::*;
-            use atomecs::per_atom::Random;
-            use atomecs::species::*;
-
-            atomecs::calculate_zeeman_shift_kernel!($t);
-            atomecs::calculate_laser_detuning_kernel!($t);
-            atomecs::calculate_rate_coefficients_kernel!($t);
-            atomecs::add_to_total_rate_kernel!($t);
-            atomecs::calculate_two_level_population_kernel!($t);
-            atomecs::calculate_mean_total_photons_scattered_kernel!($t);
-            atomecs::calculate_expected_photons_scattered_kernel!($t);
-            atomecs::calculate_actual_photons_scattered_kernel!($t);
-            atomecs::add_to_total_actual_photons_kernel!($t);
-            atomecs::calculate_absorption_forces_kernel!($t);
-            atomecs::calculate_emission_forces_kernel!($t);
-            atomecs::make_atoms_dark_kernel!($t);
-
-            // Each use of a macro needs a module of its own.
-            pub mod clear_zeeman {
-                use super::*;
-                atomecs::clear_values_kernel!(ZeemanShiftSampler<$t>);
-            }
-            pub mod clear_total_rate {
-                use super::*;
-                atomecs::clear_values_kernel!(TotalRateCoefficient<$t>);
-            }
-            pub mod clear_two_level {
-                use super::*;
-                atomecs::clear_values_kernel!(TwoLevelPopulation<$t>);
-            }
-            pub mod clear_total_photons {
-                use super::*;
-                atomecs::clear_values_kernel!(TotalPhotonsScattered<$t>);
-            }
-            pub mod clear_total_actual_photons {
-                use super::*;
-                atomecs::clear_values_kernel!(TotalActualPhotonsScattered<$t>);
-            }
-        }
-    };
-}
-transition!(strontium88_461, Strontium88_461);
-transition!(rubidium87_780d2, Rubidium87_780D2);
-transition!(strontium88_689, Strontium88_689);
+use atomecs::species::*;
+atomecs::transition_kernels!(strontium88_461, Strontium88_461);
+atomecs::transition_kernels!(rubidium87_780d2, Rubidium87_780D2);
+atomecs::transition_kernels!(strontium88_689, Strontium88_689);
