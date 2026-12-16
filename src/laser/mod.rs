@@ -2,26 +2,13 @@
 
 pub use atomecs_kernels::laser::*;
 
-use crate::initiate::NewlyCreated;
+use crate::atom::Atom;
 use crate::per_atom::{others_changed, reset_linked};
 use crate::schedule::configure_simulation_sets;
 use bevy::prelude::*;
 use index::LaserIndex;
 use intensity::{LaserIntensitySampler, LaserIntensitySamplers};
 use intensity_gradient::{LaserIntensityGradientSampler, LaserIntensityGradientSamplers};
-
-/// Attaches components used for laser calculations to [NewlyCreated] entities.
-fn attach_laser_components_to_newly_created_atoms<const N: usize>(
-    mut commands: Commands,
-    query: Query<Entity, With<NewlyCreated>>,
-) {
-    for ent in query.iter() {
-        commands
-            .entity(ent)
-            .insert(LaserIntensitySamplers::<N>::default())
-            .insert(LaserIntensityGradientSamplers::<N>::default());
-    }
-}
 
 /// This plugin provides basic functionality for laser beams, such as calculating laser intensity.
 ///
@@ -57,11 +44,9 @@ impl<const N: usize> Plugin for LaserPlugin<N> {
             )
                 .in_set(LaserSystemsSet::Set),
         );
-        app.add_systems(
-            Update,
-            attach_laser_components_to_newly_created_atoms::<N>
-                .in_set(crate::initiate::InitiateSet::AttachToNewlyCreated),
-        );
+        // Every atom samples the intensity of each beam at its position.
+        app.register_required_components::<Atom, LaserIntensitySamplers<N>>();
+        app.register_required_components::<Atom, LaserIntensityGradientSamplers<N>>();
     }
 }
 
@@ -76,7 +61,7 @@ pub mod tests {
     #[allow(unused_imports)]
     use super::*;
 
-    /// Test samplers are added to [NewlyCreated] entities.
+    /// Test atoms carry laser samplers.
     #[test]
     fn test_components_added_to_new_atoms() {
         use crate::{
@@ -88,8 +73,7 @@ pub mod tests {
         app.insert_resource(AtomECSBatchStrategy::default());
         app.add_plugins(LaserPlugin::<LASER_SIZE>);
 
-        let test_entity = app.world_mut().spawn(NewlyCreated).id();
-        app.update();
+        let test_entity = app.world_mut().spawn(Atom).id();
         assert!(app
             .world()
             .entity(test_entity)

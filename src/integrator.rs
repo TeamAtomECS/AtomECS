@@ -1,22 +1,11 @@
 //! Implements systems to integrate trajectories.
 
-use crate::atom::Force;
+use crate::atom::{Atom, Force};
 use crate::clear::clear_values;
-use crate::initiate::{InitiateSet, NewlyCreated};
 use crate::random::RandomSeed;
 use crate::schedule::configure_simulation_sets;
 pub use atomecs_kernels::integrator::*;
 use bevy::prelude::*;
-
-/// Adds [OldForce] components to [NewlyCreated] atoms.
-fn add_old_force_to_new_atoms(
-    mut commands: Commands,
-    query: Query<Entity, (With<NewlyCreated>, Without<OldForce>)>,
-) {
-    for ent in query.iter() {
-        commands.entity(ent).insert(OldForce::default());
-    }
-}
 
 #[derive(Debug, Hash, PartialEq, Eq, Clone, SystemSet)]
 pub enum IntegrationSet {
@@ -32,6 +21,7 @@ impl Plugin for IntegrationPlugin {
         app.world_mut().insert_resource(Step::default());
         app.world_mut().insert_resource(Timestep::default());
         app.init_resource::<RandomSeed>();
+        app.register_required_components::<Atom, OldForce>();
         // The two halves of the integrator sandwich the systems which add to `Force`, see `SimulationSet::Forces`.
         configure_simulation_sets(app);
         app.add_systems(Update, (
@@ -43,7 +33,6 @@ impl Plugin for IntegrationPlugin {
             )
                 .chain()
                 .in_set(IntegrationSet::BeginIntegration),
-            add_old_force_to_new_atoms.in_set(InitiateSet::AttachToNewlyCreated),
             velocity_verlet_integrate_velocity.in_set(IntegrationSet::EndIntegration),
         ));
     }
@@ -62,8 +51,7 @@ pub mod tests {
         let mut app = App::new();
         app.add_plugins(IntegrationPlugin);
 
-        let test_entity = app.world_mut().spawn(NewlyCreated).id();
-        app.update();
+        let test_entity = app.world_mut().spawn(Atom).id();
         assert!(
             app.world().entity(test_entity).contains::<OldForce>(),
             "OldForce component not added to test entity."

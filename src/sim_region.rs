@@ -7,7 +7,7 @@
 // Perhaps there is some nice macro I can write to produce the required attachment systems?
 // This pattern is also used elsewhere, eg `MagneticFieldSampler`.
 
-use crate::atom::Position;
+use crate::atom::{Atom, Position};
 use crate::initiate::NewlyCreated;
 use crate::integrator::AtomECSBatchStrategy;
 use crate::schedule::{configure_simulation_sets, SimulationSet};
@@ -121,19 +121,6 @@ fn delete_failed_region_tests(
     }
 }
 
-/// This sytem attaches [RegionTest](struct.RegionTest.html) components
-/// to all entities that are [NewlyCreated](struct.NewlyCreated.html).
-pub fn attach_region_tests_to_newly_created(
-    query: Query<Entity, With<NewlyCreated>>,
-    mut commands: Commands,
-) {
-    for entity in query.iter() {
-        commands.entity(entity).insert(RegionTest {
-            result: Result::Untested,
-        });
-    }
-}
-
 #[derive(PartialEq, Clone, Hash, Debug, Eq, SystemSet)]
 pub enum SimRegionSet {
     Set,
@@ -179,11 +166,10 @@ impl Plugin for SimulationRegionPlugin {
                 .after(SimulationSet::Initialise)
                 .in_set(SimRegionSet::Set),
         );
-        app.add_systems(
-            Update,
-            attach_region_tests_to_newly_created
-                .in_set(crate::initiate::InitiateSet::AttachToNewlyCreated),
-        );
+        // Every atom is tested against the simulation volumes.
+        app.register_required_components_with::<Atom, RegionTest>(|| RegionTest {
+            result: Result::Untested,
+        });
         app.init_resource::<AtomECSBatchStrategy>();
     }
 }
@@ -342,8 +328,7 @@ pub mod tests {
     fn test_region_tests_are_added() {
         let mut app = App::new();
         app.add_plugins(SimulationRegionPlugin);
-        let sampler_entity = app.world_mut().spawn(NewlyCreated).id();
-        app.update();
+        let sampler_entity = app.world_mut().spawn(Atom).id();
         assert!(app.world().entity(sampler_entity).contains::<RegionTest>());
     }
 }
