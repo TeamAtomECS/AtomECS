@@ -1,0 +1,10 @@
+[package]
+name = "atomecs-build"
+description = "Compiles GPU kernels for AtomECS from a `build.rs`."
+repository = "https://github.com/TeamAtomECS/AtomECS"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+serde_json = "1.0.140"

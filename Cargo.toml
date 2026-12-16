@@ -15,9 +15,9 @@ keywords = ["physics", "cold-atoms", "amop", "laser-cooling", "ecs"]
 resolver = "2"
 
 [workspace]
-members = ["kernels", "macros"]
-exclude = ["kernels/shaders"]
-default-members = [".", "kernels", "macros"]
+members = ["kernels", "kernels/build", "macros"]
+exclude = ["kernels/shaders", "examples/custom_kernels"]
+default-members = [".", "kernels", "kernels/build", "macros"]
 
 [dependencies]
 atomecs-kernels = { version = "0.1.0", path = "kernels" }
@@ -58,6 +58,10 @@ required-features = ["gpu"]
 [[example]]
 name = "gpu_mot"
 required-features = ["gpu"]
+
+[build-dependencies]
+# Builds the GPU kernels, with the `gpu` feature. See `build.rs`.
+atomecs-build = { version = "0.1.0", path = "kernels/build" }
 
 [dev-dependencies]
 criterion = "0.6"

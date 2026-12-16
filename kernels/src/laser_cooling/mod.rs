@@ -14,6 +14,7 @@ cpu! {
 
 pub mod doppler;
 pub mod force;
+mod kernels;
 pub mod photons_scattered;
 pub mod rate;
 pub mod repump;
