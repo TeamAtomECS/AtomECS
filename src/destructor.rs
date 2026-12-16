@@ -1,11 +1,17 @@
 //! Systems and Components used to delete atoms from the simulation.
 //!
-//! Atoms that leave a region defined by the [SimulationBounds](struct.SimulationBounds.html)
-//! world resource will be deleted by the [DestroyOutOfBoundAtomsSystem](struct.DestroyOutOfBoundAtomsSystem.html).
 //! Removing atoms that will not be of interest for further simulation (eg, those that escape the trapping region)
-//! ensures that CPU time will not be wasted simulating them.
+//! ensures that time will not be wasted simulating them.
+//!
+//! To remove an atom, raise its [RemovalRequested] flag, from a `#[per_atom]` function or any system. This works on
+//! both the CPU and the GPU. [DestroyAtomsPlugin] then marks the atom [ToBeDestroyed] early in
+//! [SimulationSet::Cleanup], and removes it. A CPU system that already uses `Commands` may insert [ToBeDestroyed]
+//! directly instead; it has the same effect.
 
+use crate::atom::Atom;
+use crate::flag::{mark_raised_flags, FlagComponentPairing};
 use crate::schedule::{configure_simulation_sets, SimulationSet};
+pub use atomecs_kernels::destructor::*;
 use bevy::prelude::*;
 
 /// A system that deletes entities which have been marked for destruction using the [ToBeDestroyed] component.
@@ -19,24 +25,32 @@ fn delete_to_be_destroyed_entities(
     });
 }
 
-/// This plugin implements removal of atoms marked as [ToBeDestroyed].
+/// Removes atoms from the simulation, in [SimulationSet::Cleanup]. It is the only part of AtomECS that does: other
+/// plugins, such as [SimulationRegionPlugin](crate::sim_region::SimulationRegionPlugin), ask for atoms to be removed
+/// through [RemovalRequested], and need this plugin.
 ///
 /// See also [crate::destructor].
 pub struct DestroyAtomsPlugin;
 impl Plugin for DestroyAtomsPlugin {
     fn build(&self, app: &mut App) {
         configure_simulation_sets(app);
-        app.add_systems(Update, delete_to_be_destroyed_entities.in_set(SimulationSet::Cleanup));
+        app.add_plugins(FlagComponentPairing::<ToBeDestroyed, RemovalRequested>::default());
+        app.add_systems(
+            Update,
+            delete_to_be_destroyed_entities
+                .in_set(SimulationSet::Cleanup)
+                .after(mark_raised_flags::<ToBeDestroyed, RemovalRequested>),
+        );
+        app.register_required_components::<Atom, RemovalRequested>();
     }
 }
 
-/// [Component](struct.Component.html) that marks an entity to be removed from the simulation by the [DestroyOutOfBoundAtomsSystem](struct.DestroyOutOfBoundAtomsSystem.html).
+/// Marks an entity to be removed from the simulation by [DestroyAtomsPlugin].
 ///
-/// Note that the entity will not be removed instantly once the component is added, as it requires a call to `world.maintain`.
-/// The entity will typically persist for the remainder of the frame.
-///
-/// To remove the entity in the same step, add this component before [SimulationSet::Cleanup].
+/// The entity is removed in [SimulationSet::Cleanup]: to remove it in the same step, add this component before then.
+/// Atoms whose [RemovalRequested] flag is raised are given it early in [SimulationSet::Cleanup].
 #[derive(Default, Component)]
+#[component(storage = "SparseSet")]
 pub struct ToBeDestroyed;
 
 pub mod tests {

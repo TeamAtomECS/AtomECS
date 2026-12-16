@@ -67,6 +67,7 @@ fn main() {
     app.add_plugins(atomecs::integrator::IntegrationPlugin);
     app.add_plugins(atomecs::initiate::InitiatePlugin);
     app.add_plugins(atomecs::magnetic::MagneticsPlugin);
+    app.add_plugins(atomecs::destructor::DestroyAtomsPlugin);
     app.add_plugins(atomecs::sim_region::SimulationRegionPlugin);
     app.add_systems(
         Update,

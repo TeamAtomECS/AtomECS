@@ -18,6 +18,7 @@ macro_rules! cpu {
 pub mod atom;
 pub mod clear;
 pub mod constant;
+pub mod destructor;
 pub mod dipole;
 #[cfg(not(target_arch = "spirv"))]
 pub mod gpu_data;
@@ -34,4 +35,6 @@ pub mod random;
 pub mod real;
 #[cfg(not(target_arch = "spirv"))]
 pub mod record;
+pub mod shapes;
+pub mod sim_region;
 pub mod species;

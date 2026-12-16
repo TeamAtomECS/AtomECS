@@ -76,9 +76,9 @@ impl Default for SimulationBuilder {
 
         builder.app.add_plugins(IntegrationPlugin);
         builder.app.add_plugins(MagneticsPlugin);
+        builder.app.add_plugins(DestroyAtomsPlugin);
         builder.app.add_plugins(SimulationRegionPlugin);
         builder.app.add_plugins(GravityPlugin);
-        builder.app.add_plugins(DestroyAtomsPlugin);
         builder.app.add_plugins(InitiatePlugin);
         builder.app.add_systems(Update, console_output.in_set(SimulationSet::Output));
         builder

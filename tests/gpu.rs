@@ -357,3 +357,138 @@ fn gpu_matches_cpu_while_changing_components() {
     assert!(worst.0 < 1e-8, "positions differ by {:e} m", worst.0);
     assert!(worst.1 < 1e-5, "velocities differ by {:e} m/s", worst.1);
 }
+
+/// Makes three atoms at the centre each step, moving outwards, which take the slots of atoms that left.
+fn make_atoms_at_centre(mut made: Local<u32>, mut commands: Commands) {
+    for _ in 0..3 {
+        *made += 1;
+        let a = *made as f64 * 2.399;
+        commands.spawn((
+            Atom,
+            Force::default(),
+            Mass { value: 87.0 },
+            Position::default(),
+            Velocity {
+                vel: V::new(a.cos(), a.sin(), 0.3) * 9.71,
+            },
+        ));
+    }
+}
+
+/// The atoms left after each step, by atom number, with their final positions
+fn run_leaving_region(gpu: bool) -> (Vec<Vec<u32>>, Vec<(u32, V<f64>)>) {
+    use atomecs::shapes::{Cuboid, Cylinder, Sphere};
+    use atomecs::sim_region::{SimulationVolume, VolumeType};
+    let mut app = SimulationBuilder::default().build();
+    if gpu {
+        app.add_plugins(atomecs::gpu::GpuPlugin::default());
+    }
+    app.insert_resource(Timestep { delta: 1e-6 });
+    app.add_systems(
+        Update,
+        make_atoms_at_centre.in_set(atomecs::schedule::SimulationSet::Create),
+    );
+    let w = app.world_mut();
+    w.spawn((
+        Position::default(),
+        Sphere { radius: 1e-3 },
+        SimulationVolume {
+            volume_type: VolumeType::Inclusive,
+        },
+    ));
+    w.spawn((
+        Position {
+            pos: V::new(3e-4, 0.0, 0.0),
+        },
+        Cuboid {
+            half_width: V::new(1e-4, 2e-4, 3e-4),
+        },
+        SimulationVolume {
+            volume_type: VolumeType::Exclusive,
+        },
+    ));
+    w.spawn((
+        Position {
+            pos: V::new(0.0, -4e-4, 0.0),
+        },
+        Cylinder::new(1e-4, 4e-4, V::new(1.0, 1.0, 0.0)),
+        SimulationVolume {
+            volume_type: VolumeType::Exclusive,
+        },
+    ));
+    // Atoms fly out from near the centre in all directions, at many speeds.
+    for i in 0..400 {
+        let (a, b) = (i as f64 * 2.399, (i % 17) as f64 / 17.0 * 2.0 - 1.0);
+        let direction = V::new(
+            a.cos() * (1.0 - b * b).sqrt(),
+            a.sin() * (1.0 - b * b).sqrt(),
+            b,
+        );
+        w.spawn((
+            Atom,
+            Force::default(),
+            Mass { value: 87.0 },
+            Position {
+                pos: direction * 1.3e-5,
+            },
+            Velocity {
+                // Not round numbers, so that no atom lands exactly on the edge of a volume.
+                vel: direction * (1.37 + (i % 23) as f64 * 2.03),
+            },
+        ));
+    }
+    let mut left = vec![];
+    for _ in 0..200 {
+        app.update();
+        if gpu {
+            atomecs::gpu::sync(app.world_mut());
+        }
+        let w = app.world_mut();
+        let mut numbers: Vec<u32> = w
+            .query_filtered::<&AtomNumber, With<Atom>>()
+            .iter(w)
+            .map(|n| n.0)
+            .collect();
+        numbers.sort();
+        left.push(numbers);
+    }
+    let w = app.world_mut();
+    let mut last: Vec<(u32, V<f64>)> = w
+        .query_filtered::<(&AtomNumber, &Position), With<Atom>>()
+        .iter(w)
+        .map(|(n, p)| (n.0, p.pos))
+        .collect();
+    last.sort_by_key(|x| x.0);
+    (left, last)
+}
+
+/// Atoms leave the simulation region at the same step on both backends, and new atoms that take their slots stay.
+#[test]
+fn gpu_matches_cpu_while_atoms_leave_region() {
+    let ((cpu_left, cpu_last), (gpu_left, gpu_last)) =
+        (run_leaving_region(false), run_leaving_region(true));
+    let first_atoms_left = cpu_left
+        .last()
+        .unwrap()
+        .iter()
+        .filter(|&&n| n < 400)
+        .count();
+    assert!(first_atoms_left < 200, "most atoms leave");
+    assert!(first_atoms_left > 0, "some atoms stay");
+    assert!(
+        cpu_left.last().unwrap().iter().any(|&n| n >= 400),
+        "new atoms stay"
+    );
+    for (step, (c, g)) in cpu_left.iter().zip(&gpu_left).enumerate() {
+        assert_eq!(c, g, "different atoms left after step {}", step);
+    }
+    for ((n, p), (_, q)) in cpu_last.iter().zip(&gpu_last) {
+        assert!(
+            (p - q).amax() < 1e-9,
+            "atom {}: {:?} on the CPU, {:?} on the GPU",
+            n,
+            p,
+            q
+        );
+    }
+}

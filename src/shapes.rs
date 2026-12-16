@@ -3,11 +3,9 @@
 use nalgebra::Vector3;
 use rand;
 use rand::Rng;
-use bevy::prelude::*;
 
-pub trait Volume {
-    fn contains(&self, volume_position: &Vector3<f64>, entity_position: &Vector3<f64>) -> bool;
-}
+// The shapes, and whether they contain a point. Here they can also give random points on their surface.
+pub use atomecs_kernels::shapes::*;
 
 pub trait Surface {
     /// Returns (random point, normal) on the surface, uniformly distributed. The normal points outwards.
@@ -15,50 +13,6 @@ pub trait Surface {
         &self,
         surface_position: &Vector3<f64>,
     ) -> (Vector3<f64>, Vector3<f64>);
-}
-
-/// A cylindrical shape
-#[derive(Component)]
-#[component(storage = "SparseSet")]
-pub struct Cylinder {
-    /// Radius of the cylindrical volume.
-    pub radius: f64,
-    /// Length of the cylindrical volume.
-    pub length: f64,
-    /// A normalised vector, aligned to the direction of the cylinder.
-    pub direction: Vector3<f64>,
-    /// A normalised vector, aligned perpendicular to the cylinder.
-    pub perp_x: Vector3<f64>,
-    /// A normalised vector, aligned perpendicular to the cylinder.
-    pub perp_y: Vector3<f64>,
-}
-
-impl Cylinder {
-    pub fn new(radius: f64, length: f64, direction: Vector3<f64>) -> Cylinder {
-        let dir = Vector3::new(0.23, 1.2, 0.4563).normalize();
-        let perp_x = direction.normalize().cross(&dir);
-        let perp_y = direction.normalize().cross(&perp_x);
-        Cylinder {
-            radius,
-            length,
-            direction: direction.normalize(),
-            perp_x,
-            perp_y,
-        }
-    }
-}
-
-impl Volume for Cylinder {
-    fn contains(&self, volume_position: &Vector3<f64>, entity_position: &Vector3<f64>) -> bool {
-        let delta = volume_position - entity_position;
-        let projection = delta.dot(&self.direction);
-
-        if f64::abs(projection) > self.length / 2.0 {
-            return false;
-        }
-        let orthogonal = delta - projection * self.direction;
-        orthogonal.norm_squared() < self.radius.powi(2)
-    }
 }
 
 impl Surface for Cylinder {
@@ -95,20 +49,6 @@ impl Surface for Cylinder {
     }
 }
 
-/// A sphere.
-#[derive(Component)]
-#[component(storage = "SparseSet")]
-pub struct Sphere {
-    pub radius: f64,
-}
-
-impl Volume for Sphere {
-    fn contains(&self, volume_position: &Vector3<f64>, entity_position: &Vector3<f64>) -> bool {
-        let delta = entity_position - volume_position;
-        delta.norm_squared() < self.radius.powi(2)
-    }
-}
-
 impl Surface for Sphere {
     fn get_random_point_on_surface(
         &self,
@@ -126,23 +66,6 @@ impl Surface for Sphere {
         );
         let position = surface_position + self.radius * normal;
         (position, normal)
-    }
-}
-
-/// A cuboid.
-#[derive(Component)]
-#[component(storage = "SparseSet")]
-pub struct Cuboid {
-    /// The dimension of the cuboid volume, from center to vertex (1,1,1).
-    pub half_width: Vector3<f64>,
-}
-
-impl Volume for Cuboid {
-    fn contains(&self, volume_position: &Vector3<f64>, entity_position: &Vector3<f64>) -> bool {
-        let delta = entity_position - volume_position;
-        delta[0].abs() < self.half_width[0]
-            && delta[1].abs() < self.half_width[1]
-            && delta[2].abs() < self.half_width[2]
     }
 }
 
