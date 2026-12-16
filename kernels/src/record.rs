@@ -374,6 +374,11 @@ pub enum Op {
     Despawn(Entity, u32),
 }
 
+/// Marks the systems of [clear_values](crate::clear::clear_values), which ask for it, so that the GPU backend can find
+/// them in a schedule. It is never inserted.
+#[derive(Resource)]
+pub struct Clears;
+
 /// Where systems record what the GPU should do. Its presence means that the GPU backend is in use.
 #[derive(Resource, Default)]
 pub struct GpuQueue {

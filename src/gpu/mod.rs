@@ -27,14 +27,17 @@
 //!
 //! # Values the GPU does not keep
 //!
-//! A component that is cleared each step ([clear_values](crate::clear::clear_values)) before anything else uses it,
-//! and that no CPU system reads, lives only while the GPU works on a step: it is neither loaded nor stored. [sync]
-//! does not read it back, and warns. To read one outside systems, ask for it with [GpuPlugin::read_on_cpu].
+//! The [GpuGraph], made from the schedule, says in what order the step uses each value. A kernel stores a value only
+//! if something may read it later: a function or CPU system later in the step, or the next step, unless a clear
+//! ([clear_values](crate::clear::clear_values)) that runs every step sets it first. So a component that is cleared
+//! each step, and that no CPU system reads after its clear, lives only while the GPU works on a step. [sync] does not
+//! read it back, and warns. To read one outside systems, ask for it with [GpuPlugin::read_on_cpu].
 //!
 //! # Seeing what happens
 //!
-//! [Gpu::syncs] lists where the CPU waits for the GPU, and why, and [Gpu::log] the functions in each kernel. Set
-//! `ATOMECS_GPU_WGSL` to a directory to save each kernel's WGSL there.
+//! [Gpu::syncs] lists where the CPU waits for the GPU, and why, [Gpu::log] the functions in each kernel, and
+//! [Gpu::graph] the step in order. Set `ATOMECS_GPU_WGSL` to a directory to save each kernel's WGSL there.
+mod graph;
 mod join;
 mod register_plan;
 mod sync;
@@ -42,6 +45,8 @@ mod sync;
 use crate::record::{slot, Column, GpuQueue, Key, Op, Stage};
 use bevy::ecs::component::ComponentId;
 use bevy::prelude::*;
+pub use graph::GpuGraph;
+use graph::{KernelEnd, PerAtomValueKind, RegisterScope};
 use join::{data, Buf, Context, Data, Joined, Library, HAS_WORDS};
 use std::any::TypeId;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -90,7 +95,7 @@ impl Plugin for GpuPlugin {
 
 /// Copies everything that the GPU has changed into Bevy. For use outside systems, such as after `app.update()`.
 pub fn sync(world: &mut World) {
-    sync::sync(world, &[], &[], true, false);
+    sync::sync(world, KernelEnd::OutsideSchedule, &[], &[], true, false);
 }
 
 struct Kernel {
@@ -165,17 +170,12 @@ pub struct Gpu {
     /// Linked values written in this step, which later kernels of the step read
     earlier: HashSet<Data>,
     in_flight: VecDeque<wgpu::SubmissionIndex>,
-    /// Components that CPU systems look at
-    on_cpu: HashSet<ComponentId>,
-    /// A CPU system looks at everything.
-    pub(super) on_cpu_everything: bool,
     /// Components to keep for reading outside systems
     read_on_cpu: HashSet<TypeId>,
-    /// Values of atoms used by kernels already dispatched in this step
-    used: HashSet<Data>,
     /// Values not stored that have been asked for, and warned about
     warned: HashSet<Data>,
-    on_cpu_linked: HashSet<Data>,
+    /// The order in which the step uses each value, from the schedule. Its `Display` lists it.
+    pub graph: GpuGraph,
     pub counts: Counts,
     /// The functions in each kernel made, in order
     pub log: Vec<String>,
@@ -300,12 +300,9 @@ impl Gpu {
             others: Default::default(),
             earlier: Default::default(),
             in_flight: Default::default(),
-            on_cpu: Default::default(),
-            on_cpu_everything: false,
             read_on_cpu: Default::default(),
-            used: Default::default(),
             warned: Default::default(),
-            on_cpu_linked: Default::default(),
+            graph: Default::default(),
             counts: Default::default(),
             log: vec![],
             syncs: vec![],
@@ -395,14 +392,23 @@ impl Gpu {
             .is_some_and(|id| w.get_entity(e).is_ok_and(|e| e.contains_id(id)))
     }
 
-    /// Dispatches everything recorded, in order. `mid_step`: more functions of this step will follow.
-    fn flush(&mut self, w: &mut World, mid_step: bool) {
+    /// Dispatches everything recorded, in order. `kernel_end`: where in the step the last kernel ends.
+    fn flush(&mut self, w: &mut World, kernel_end: KernelEnd) {
         let t = std::time::Instant::now();
-        self.flush_inner(w, mid_step);
+        self.flush_inner(w, kernel_end);
         self.counts.flushing += t.elapsed();
     }
 
-    fn flush_inner(&mut self, w: &mut World, mid_step: bool) {
+    /// A CPU system, or the user through [GpuPlugin::read_on_cpu], may read the value.
+    fn may_be_read_on_cpu(&self, w: &World, value: &Data) -> bool {
+        let cpu = self.columns[value].info.cpu;
+        self.read_on_cpu.contains(&cpu)
+            || w.components()
+                .get_id(cpu)
+                .is_some_and(|c| self.graph.may_be_read_on_cpu(c))
+    }
+
+    fn flush_inner(&mut self, w: &mut World, kernel_end: KernelEnd) {
         let ops = canonical(std::mem::take(
             w.resource_mut::<GpuQueue>().ops.get_mut().unwrap(),
         ));
@@ -412,7 +418,16 @@ impl Gpu {
                 self.learn(w, s);
             }
         }
-        let mut left = ops.iter().filter(|o| matches!(o, Op::Stage(_))).count();
+        // The values that the function of each op uses. A kernel that ends before later functions of this flush keeps
+        // them for those functions.
+        let values_used_by_op: Vec<Vec<Data>> = ops
+            .iter()
+            .map(|o| match o {
+                Op::Stage(s) => (0..s.args.len()).map(|a| data(s, a)).collect(),
+                _ => vec![],
+            })
+            .collect();
+        let mut next_op_index: usize;
         // Changes to atoms since the last function
         let mut changes = Changes::default();
         let mut chunk: Vec<Stage> = vec![];
@@ -421,14 +436,19 @@ impl Gpu {
         macro_rules! dispatch {
             () => {
                 if !chunk.is_empty() {
-                    left -= chunk.len();
-                    self.dispatch(w, &chunk, mid_step || left > 0);
+                    let used_later: BTreeSet<Data> = values_used_by_op[next_op_index..]
+                        .iter()
+                        .flatten()
+                        .copied()
+                        .collect();
+                    self.dispatch(w, &chunk, kernel_end, &used_later);
                     chunk.clear();
                     seen.clear();
                 }
             };
         }
-        for op in ops {
+        for (op_index, op) in ops.into_iter().enumerate() {
+            next_op_index = op_index;
             match op {
                 Op::Stage(s) => {
                     self.change(w, &mut changes);
@@ -506,13 +526,22 @@ impl Gpu {
                 _ => {}
             }
         }
+        next_op_index = values_used_by_op.len();
         dispatch!();
         self.change(w, &mut changes);
-        if !mid_step {
-            self.used.clear();
-            for d in std::mem::take(&mut self.earlier) {
-                if !self.on_cpu_linked.contains(&d) {
-                    self.columns.get_mut(&d).unwrap().newer = Newer::Neither;
+        if kernel_end == KernelEnd::EndOfStep {
+            // Linked values start again in each step.
+            let linked: Vec<Data> = self
+                .columns
+                .keys()
+                .filter(|d| matches!(d.0, Key::Linked(_)))
+                .copied()
+                .collect();
+            for d in linked {
+                let gone = self.earlier.remove(&d) && !self.may_be_read_on_cpu(w, &d);
+                let c = self.columns.get_mut(&d).unwrap();
+                if gone || c.newer == Newer::Nowhere {
+                    c.newer = Newer::Neither;
                 }
             }
             // Let the CPU run at most a few steps ahead.
@@ -551,14 +580,17 @@ impl Gpu {
                 }
             }
             let d = data(s, i);
-            if let (Some(info), false) = (a.column, self.columns.contains_key(&d)) {
-                let seen = w
-                    .components()
-                    .get_id(info.cpu)
-                    .is_some_and(|id| self.on_cpu.contains(&id));
-                if seen && matches!(a.key, Key::Linked(_)) {
-                    self.on_cpu_linked.insert(d);
+            let value_kind = match d.0 {
+                Key::Atom(_) => Some(PerAtomValueKind::Atom),
+                Key::Linked(_) => Some(PerAtomValueKind::Linked),
+                _ => None,
+            };
+            if let (Some(info), Some(value_kind)) = (a.column, value_kind) {
+                if let Some(c) = w.components().get_id(info.cpu) {
+                    self.graph.record_value_kind(c, value_kind);
                 }
+            }
+            if let (Some(info), false) = (a.column, self.columns.contains_key(&d)) {
                 self.columns.insert(
                     d,
                     Col {
@@ -641,7 +673,7 @@ impl Gpu {
                         && c.size > 0
                         && (matches!(d.0, Key::Atom(_))
                             || self.earlier.contains(d)
-                            || self.on_cpu_linked.contains(d))
+                            || self.may_be_read_on_cpu(w, d))
                 })
                 .filter_map(|(_, c)| c.buf.clone().map(|b| (b, c.info, c.size)))
                 .collect();
@@ -697,32 +729,49 @@ impl Gpu {
         }
     }
 
-    fn dispatch(&mut self, w: &mut World, stages: &[Stage], mid_step: bool) {
+    /// `kernel_end`: where in the step the kernel ends. `used_later`: values that functions use which will be
+    /// dispatched in later kernels before then.
+    fn dispatch(
+        &mut self,
+        w: &mut World,
+        stages: &[Stage],
+        kernel_end: KernelEnd,
+        used_later: &BTreeSet<Data>,
+    ) {
         if self.slots.is_empty() {
             return;
         }
         let mut earlier: Vec<_> = self.earlier.iter().copied().collect();
         earlier.sort();
-        // Values of atoms that nothing reads after this kernel until they are next cleared: the step ends with it, no
-        // earlier kernel of the step used them, and the CPU does not look at them.
-        let mut unread = BTreeSet::new();
-        if !mid_step && !self.on_cpu_everything {
-            for s in stages {
-                for (i, a) in s.args.iter().enumerate() {
-                    let d = data(s, i);
-                    let Some(c) = a.column else { continue };
-                    let on_cpu = self.read_on_cpu.contains(&c.cpu)
-                        || w.components()
-                            .get_id(c.cpu)
-                            .is_some_and(|id| self.on_cpu.contains(&id));
-                    if matches!(d.0, Key::Atom(_)) && !on_cpu && !self.used.contains(&d) {
-                        unread.insert(d);
-                    }
+        // Values of atoms that something may read after this kernel
+        let mut persisted = BTreeSet::new();
+        for s in stages {
+            for (i, a) in s.args.iter().enumerate() {
+                let d = data(s, i);
+                let (Some(c), Key::Atom(_) | Key::Linked(_)) = (a.column, d.0) else {
+                    continue;
+                };
+                if self.columns[&d].newer == Newer::Nowhere && matches!(d.0, Key::Linked(_)) {
+                    panic!(
+                        "{} is used again in this step, but an earlier kernel did not keep it. This is a bug in \
+                         atomecs.",
+                        c.name
+                    );
+                }
+                let scope = match w.components().get_id(c.cpu) {
+                    Some(id) => self.graph.get_scope_of_register(kernel_end, id),
+                    None => RegisterScope::Persisted,
+                };
+                if used_later.contains(&d)
+                    || self.read_on_cpu.contains(&c.cpu)
+                    || scope == RegisterScope::Persisted
+                {
+                    persisted.insert(d);
                 }
             }
         }
         let key = format!(
-            "{:?} {mid_step} {earlier:?} {unread:?} {:?} {}",
+            "{:?} {earlier:?} {persisted:?} {:?}",
             stages
                 .iter()
                 .map(|s| (
@@ -734,7 +783,6 @@ impl Gpu {
                 ))
                 .collect::<Vec<_>>(),
             self.bits.len(),
-            self.on_cpu_linked.len()
         );
         let kernel = match self.kernels.get(&key) {
             Some(k) => k.clone(),
@@ -744,9 +792,7 @@ impl Gpu {
                     &Context {
                         bits: &self.bits,
                         earlier: &self.earlier,
-                        mid_step,
-                        on_cpu: &self.on_cpu_linked,
-                        unread: &unread,
+                        persisted: &persisted,
                     },
                 );
                 if let Ok(dir) = std::env::var("ATOMECS_GPU_WGSL") {
@@ -816,9 +862,8 @@ impl Gpu {
         for d in &kernel.joined.loaded {
             if self.columns[d].newer == Newer::Nowhere {
                 panic!(
-                    "{} is read before it is cleared, but the GPU did not keep it: it was cleared before any other use \
-                     in an earlier step, and nothing read it. A function that reads it before `clear_values` runs \
-                     only on some steps?",
+                    "{} is read, but an earlier kernel did not keep it, as the GpuGraph said nothing would read it. \
+                     This is a bug in atomecs.",
                     self.columns[d].info.name
                 );
             }
@@ -867,15 +912,8 @@ impl Gpu {
                 self.earlier.insert(*d);
             }
         }
-        for d in &kernel.joined.dropped {
+        for d in &kernel.joined.kernel_scoped {
             self.columns.get_mut(d).unwrap().newer = Newer::Nowhere;
-        }
-        for s in stages {
-            for i in 0..s.args.len() {
-                if matches!(s.args[i].key, Key::Atom(_)) {
-                    self.used.insert(data(s, i));
-                }
-            }
         }
     }
 

@@ -1,9 +1,12 @@
 //! Looks at what every system reads and writes, and inserts a sync before each one that looks at atoms on the CPU.
 //! Conditions (`run_if`) are treated the same way, whether they belong to a system or to a set. Also adds a system
 //! before everything else, and one after, which finishes the work of the step.
+//!
+//! It also makes the [GpuGraph] of the schedule: the `#[per_atom]` functions and the syncs, in order.
+use super::graph::{GpuGraph, KernelEnd, Kind, Node};
 use super::{Gpu, Newer};
 use crate::atom::Atom;
-use crate::record::GpuQueue;
+use crate::record::{Clears, GpuQueue};
 use bevy::ecs::component::ComponentId;
 use bevy::ecs::schedule::{
     graph, ApplyDeferred, ConditionWithAccess, FlattenedDependencies, NodeId, ScheduleBuildError,
@@ -16,9 +19,11 @@ use std::any::TypeId;
 use std::collections::{HashMap, HashSet};
 
 /// Catches up with the GPU, copies to Bevy what it changed of `reads` and `writes` (or everything), and notes that
-/// `writes` will be newer on the CPU. `deferred`: the system has commands, which may change atoms.
+/// `writes` will be newer on the CPU. `kernel_end`: where in the step a kernel dispatched now would end. `deferred`:
+/// the system has commands, which may change atoms.
 pub(super) fn sync(
     w: &mut World,
+    kernel_end: KernelEnd,
     reads: &[ComponentId],
     writes: &[ComponentId],
     everything: bool,
@@ -45,7 +50,7 @@ pub(super) fn sync(
     };
     w.resource_scope(|w, mut g: Mut<Gpu>| {
         if pending {
-            g.flush(w, true);
+            g.flush(w, kernel_end);
         }
         g.download(
             w,
@@ -68,7 +73,7 @@ fn begin(w: &mut World) {
 }
 
 fn end(w: &mut World) {
-    w.resource_scope(|w, mut g: Mut<Gpu>| g.flush(w, false));
+    w.resource_scope(|w, mut g: Mut<Gpu>| g.flush(w, KernelEnd::EndOfStep));
 }
 
 /// Which systems and sets had their conditions met in this run
@@ -200,10 +205,34 @@ impl ScheduleBuildPass for SyncPass {
     ) -> Result<(), ScheduleBuildError> {
         w.init_resource::<Ran>();
         w.init_resource::<Known>();
-        let (queue, atom) = (
+        let (queue, atom, clears) = (
             w.register_component::<GpuQueue>(),
             w.register_component::<Atom>(),
+            w.register_component::<Clears>(),
         );
+        // Systems that may not run in a step, before the conditions are moved to syncs
+        let conditional: HashSet<SystemKey> = graph
+            .systems
+            .iter()
+            .map(|(key, ..)| key)
+            .filter(|key| {
+                graph
+                    .systems
+                    .get_conditions(*key)
+                    .is_some_and(|c| !c.is_empty())
+            })
+            .chain(
+                self.members
+                    .iter()
+                    .filter(|(set, _)| {
+                        graph
+                            .system_sets
+                            .get_conditions(**set)
+                            .is_some_and(|c| !c.is_empty())
+                    })
+                    .flat_map(|(_, members)| members.iter().copied()),
+            )
+            .collect();
         let mut known = w.remove_resource::<Known>().unwrap();
         known.atoms.insert(atom);
         // `#[per_atom]` systems are the ones that use the queue. Their queries say what belongs to atoms, and what to
@@ -232,6 +261,33 @@ impl ScheduleBuildPass for SyncPass {
         known.others.extend(others);
         let atoms = known.atoms.clone();
         known.others.retain(|c| !atoms.contains(c));
+        // The nodes of the GpuGraph, by the key of their system: first the `#[per_atom]` systems, then each sync as it
+        // is added, for the CPU system or condition that it comes before.
+        let mut nodes: Vec<(SystemKey, Node)> = mine
+            .iter()
+            .map(|&key| {
+                let system = graph.systems.get(key).unwrap();
+                let is_clear_values = match system.access() {
+                    SystemAccess::Shared(a) => a.combined_access().has_read(clears),
+                    _ => false,
+                };
+                let node = Node {
+                    name: short(&system.name().to_string()),
+                    kind: match is_clear_values {
+                        true => Kind::ClearValues,
+                        false => Kind::PerAtomGpu,
+                    },
+                    components: known
+                        .look(system.access(), atom)
+                        .reads
+                        .into_iter()
+                        .collect(),
+                    runs_after: Default::default(),
+                    runs_every_step: !conditional.contains(&key),
+                };
+                (key, node)
+            })
+            .collect();
         fn all(known: &Known, atom: ComponentId, c: Option<&[ConditionWithAccess]>) -> Look {
             c.unwrap_or_default()
                 .iter()
@@ -279,18 +335,28 @@ impl ScheduleBuildPass for SyncPass {
                 (false, false) => read.join(", "),
             };
             let mut g = w.resource_mut::<Gpu>();
-            g.on_cpu.extend(&l.reads);
-            g.on_cpu_everything |= l.everything;
             g.syncs.push(format!("{what} before {}", short(name)));
         };
-        let sync_for = |l: &Look| {
+        // A sync, which comes just before the node with index `node_index`
+        let sync_for = |l: &Look, node_index: usize| {
             let (r, x, e) = (
                 l.reads.iter().copied().collect::<Vec<_>>(),
                 l.writes.iter().copied().collect::<Vec<_>>(),
                 l.everything,
             );
             let d = l.deferred;
-            move |w: &mut World| sync(w, &r, &x, e, d)
+            move |w: &mut World| sync(w, KernelEnd::BeforeNode(node_index), &r, &x, e, d)
+        };
+        // The node of a CPU system or condition. An exclusive system has no known components, as it may use any.
+        let cpu_node = |name: String, l: &Look, runs_every_step: bool| Node {
+            name: short(&name),
+            kind: match l.everything {
+                true => Kind::WorldCpu,
+                false => Kind::Cpu,
+            },
+            components: l.reads.iter().copied().collect(),
+            runs_after: Default::default(),
+            runs_every_step,
         };
 
         // A set's conditions are asked once, before its first system. So that a sync can know the answer too, a
@@ -347,7 +413,9 @@ impl ScheduleBuildPass for SyncPass {
             gates.push(gate);
             if l.looks {
                 on_cpu(w, &l, "the condition of a set");
-                add(graph, &mut deps, &first, &[gate], vec![], sync_for(&l));
+                let f = sync_for(&l, nodes.len());
+                let key = add(graph, &mut deps, &first, &[gate], vec![], f);
+                nodes.push((key, cpu_node("the condition of a set".into(), &l, false)));
             }
             for m in members {
                 gated.entry(*m).or_default().push(node);
@@ -365,16 +433,13 @@ impl ScheduleBuildPass for SyncPass {
             };
             let name = graph.systems.get(key).unwrap().name().to_string();
             if condition.looks {
-                on_cpu(w, &condition, &format!("the condition of {name}"));
+                let what = format!("the condition of {name}");
+                on_cpu(w, &condition, &what);
                 let (first, conditions) = (incoming(&deps, key), gates(w));
-                add(
-                    graph,
-                    &mut deps,
-                    &first,
-                    &[key],
-                    conditions,
-                    sync_for(&condition),
-                );
+                let f = sync_for(&condition, nodes.len());
+                let sync = add(graph, &mut deps, &first, &[key], conditions, f);
+                let runs_every_step = !conditional.contains(&key);
+                nodes.push((sync, cpu_node(what, &condition, runs_every_step)));
             }
             if own.looks {
                 on_cpu(w, &own, &name);
@@ -386,8 +451,8 @@ impl ScheduleBuildPass for SyncPass {
                     vec![follow(w, node)],
                 );
                 conditions.splice(0..0, gates(w));
-                let f = sync_for(&own);
-                add(
+                let f = sync_for(&own, nodes.len());
+                let sync = add(
                     graph,
                     &mut deps,
                     &first,
@@ -398,8 +463,39 @@ impl ScheduleBuildPass for SyncPass {
                         f(w);
                     },
                 );
+                let runs_every_step = !conditional.contains(&key);
+                nodes.push((sync, cpu_node(name, &own, runs_every_step)));
             }
         }
+
+        // The nodes that run before each node: every system it depends on, directly or not, that is also a node.
+        let node_index_by_key: HashMap<SystemKey, usize> = nodes
+            .iter()
+            .enumerate()
+            .map(|(node_index, (key, _))| (*key, node_index))
+            .collect();
+        for (key, node) in &mut nodes {
+            let (mut visited, mut to_visit) = (HashSet::new(), vec![*key]);
+            while let Some(visiting) = to_visit.pop() {
+                for earlier in deps
+                    .graph()
+                    .neighbors_directed(visiting, graph::Direction::Incoming)
+                {
+                    if visited.insert(earlier) {
+                        to_visit.push(earlier);
+                        if let Some(earlier_index) = node_index_by_key.get(&earlier) {
+                            node.runs_after.insert(*earlier_index);
+                        }
+                    }
+                }
+            }
+        }
+        let component_names = atoms
+            .iter()
+            .map(|c| (*c, short(&w.components().get_name(*c).unwrap().to_string())))
+            .collect();
+        let nodes = nodes.into_iter().map(|(_, node)| node).collect();
+        w.resource_mut::<Gpu>().graph = GpuGraph::new(nodes, component_names);
 
         // Before and after everything
         let everything: Vec<SystemKey> = graph.systems.iter().map(|(key, ..)| key).collect();
