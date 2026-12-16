@@ -1,8 +1,7 @@
 //! The GPU kernels of AtomECS: one for each `#[per_atom]` function, and each transition it is used with.
 //!
-//! Built twice, as `atomecs` ships both: `src/gpu/atomecs.spv`, for any GPU, and `src/gpu/atomecs_int64.spv`, with the
-//! `int64` feature, for GPUs with 64-bit integers, on which random numbers are faster. `atomecs`'s `build.rs` builds
-//! them again whenever this crate, `kernels` or `macros` changes, and replaces the committed ones.
+//! `atomecs`'s `build.rs` builds it twice, whenever it, `kernels` or `macros` changes: once for any GPU, and once with
+//! the `int64` feature, for GPUs with 64-bit integers, on which random numbers are faster.
 //!
 //! Kernels which a user's own functions or transitions need are made in the same way, in a crate of their own: see
 //! `examples/custom_kernels`.

@@ -60,12 +60,11 @@ name = "gpu_mot"
 required-features = ["gpu"]
 
 [build-dependencies]
-# Builds the GPU kernels again when their source changes. See `build.rs`.
+# Builds the GPU kernels, with the `gpu` feature. See `build.rs`.
 atomecs-build = { version = "0.1.0", path = "kernels/build" }
 
 [dev-dependencies]
 criterion = "0.6"
-atomecs-build = { version = "0.1.0", path = "kernels/build" }
 
 [profile.release]
 opt-level = 3

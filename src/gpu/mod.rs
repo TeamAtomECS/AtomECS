@@ -17,7 +17,9 @@
 //!
 //! # Kernels
 //!
-//! The kernels of AtomECS are built in, for the transitions that come with it. A function or transition of your own
+//! The kernels of AtomECS, for the transitions that come with it, are built with AtomECS when the `gpu` feature is on.
+//! This needs `cargo-gpu`: `cargo install cargo-gpu --version 0.11.0`. The first build fetches the compiler that
+//! rust-gpu needs, and takes several minutes; later builds only rebuild kernels whose source has changed. A function or transition of your own
 //! needs kernels of its own, made in a crate of kernels and built by `atomecs_build` from your `build.rs`. Give them to
 //! [GpuPlugin::with_kernels] with [include_kernels](crate::include_kernels). `examples/custom_kernels` shows how.
 //!
@@ -54,10 +56,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
-/// The kernels of AtomECS, compiled from `kernels/shaders`, for any GPU.
-pub const KERNELS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/atomecs.spv"));
+/// The kernels of AtomECS, compiled from `kernels/shaders` by `build.rs`, for any GPU.
+pub const KERNELS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/atomecs_shaders.spv"));
 /// The same, built with `--capabilities Int64`, for GPUs with 64-bit integers. Random numbers are faster.
-pub const KERNELS_INT64: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/atomecs_int64.spv"));
+pub const KERNELS_INT64: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/atomecs_shaders_int64.spv"));
 
 /// Runs `#[per_atom]` systems on a GPU. See [crate::gpu].
 #[derive(Default)]

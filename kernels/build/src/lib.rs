@@ -23,17 +23,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// What AtomECS's own kernels are built from, relative to the `atomecs` package. See [hash_sources].
-pub const ATOMECS_KERNEL_SOURCES: &[&str] = &[
-    "kernels/src",
-    "kernels/Cargo.toml",
-    "kernels/shaders/src",
-    "kernels/shaders/Cargo.toml",
-    "kernels/shaders/Cargo.lock",
-    "macros/src",
-    "macros/Cargo.toml",
-];
-
 /// The version of `cargo-gpu` that AtomECS's kernels are built with.
 pub const CARGO_GPU_VERSION: &str = "0.11.0";
 
@@ -57,7 +46,7 @@ impl KernelSet {
 }
 
 /// Builds the crate of kernels in the directory `kernel_crate` (relative to the package whose `build.rs` calls this)
-/// into `OUT_DIR`, as `<crate name>.spv`. Tells Cargo to run the build script again whenever the crate, or any local
+/// into `OUT_DIR`, as `<crate name>.spv`, with `_` for any `-` in the name. Tells Cargo to run the build script again whenever the crate, or any local
 /// crate it uses, changes. Panics, stopping the build, if the kernels cannot be built.
 pub fn build_kernels(kernel_crate: &str) {
     build_kernel_sets(kernel_crate, &[KernelSet::Plain]);
@@ -177,7 +166,7 @@ pub fn work_dir(out_dir: &Path) -> PathBuf {
     target.join("atomecs-kernels")
 }
 
-/// The name of the package of the crate of kernels.
+/// The name of the crate of kernels, as Rust spells it: with `_` for each `-` in the name of its package.
 fn crate_name(kernel_crate: &Path) -> String {
     metadata(kernel_crate)["packages"]
         .as_array()
@@ -186,7 +175,7 @@ fn crate_name(kernel_crate: &Path) -> String {
         .find(|p| {
             Path::new(p["manifest_path"].as_str().unwrap()) == kernel_crate.join("Cargo.toml")
         })
-        .map(|p| p["name"].as_str().unwrap().to_string())
+        .map(|p| p["name"].as_str().unwrap().replace('-', "_"))
         .expect("the crate of kernels is not in its own metadata")
 }
 
@@ -237,36 +226,7 @@ fn metadata(kernel_crate: &Path) -> serde_json::Value {
     serde_json::from_slice(&result.stdout).unwrap()
 }
 
-/// A hash of the files in `paths` (files, or directories searched recursively) under `root`: their paths relative to
-/// `root`, and their contents with any `\r` removed, so that it is the same on Windows. Used by AtomECS to know whether
-/// its committed kernels were built from the current source.
-pub fn hash_sources(root: &Path, paths: &[&str]) -> String {
-    let mut files = vec![];
-    for path in paths {
-        collect_files(&root.join(path), &mut files);
-    }
-    files.sort();
-    let mut all = vec![];
-    for file in files {
-        let relative = file
-            .strip_prefix(root)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
-        all.extend_from_slice(relative.as_bytes());
-        all.push(0);
-        all.extend(
-            std::fs::read(&file)
-                .unwrap()
-                .into_iter()
-                .filter(|b| *b != b'\r'),
-        );
-        all.push(0);
-    }
-    fnv(&all)
-}
-
-/// FNV-1a, 64 bits, in hexadecimal: stable across Rust versions, unlike the standard library's hasher.
+/// FNV-1a, 64 bits, in hexadecimal: a short name made from a path.
 fn fnv(bytes: &[u8]) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in bytes {
