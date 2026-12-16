@@ -97,6 +97,7 @@ macro_rules! transition {
             use atomecs::laser_cooling::force::*;
             use atomecs::laser_cooling::photons_scattered::*;
             use atomecs::laser_cooling::rate::*;
+            use atomecs::laser_cooling::repump::*;
             use atomecs::laser_cooling::sampler::*;
             use atomecs::laser_cooling::transition::*;
             use atomecs::laser_cooling::twolevel::*;
@@ -117,6 +118,7 @@ macro_rules! transition {
             atomecs::add_to_total_actual_photons_kernel!($t);
             atomecs::calculate_absorption_forces_kernel!($t);
             atomecs::calculate_emission_forces_kernel!($t);
+            atomecs::make_atoms_dark_kernel!($t);
 
             // Each use of a macro needs a module of its own.
             pub mod clear_zeeman {

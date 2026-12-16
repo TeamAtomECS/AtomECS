@@ -1,20 +1,19 @@
 //! Handling of dark states and repumping
 
-use crate::laser_cooling::photons_scattered::TotalPhotonsScattered;
+use crate::flag::FlagComponentPairing;
 use crate::schedule::SimulationSet;
+pub use atomecs_kernels::laser_cooling::repump::*;
 use bevy::prelude::*;
-use rand;
-use rand::Rng;
 use std::marker::PhantomData;
 
-use super::transition::{TransitionComponent, TransitionStatus};
+use super::transition::TransitionComponent;
 use super::LaserCoolingSystemsSet;
 
 /// Loses atoms of species `T` into dark states: each photon they scatter may depump them. Add it after the
 /// [LaserCoolingPlugin](super::LaserCoolingPlugin) of `T`.
 ///
 /// The chance is kept in the [RepumpLoss] resource, which may be changed during a simulation. It is shared by every
-/// species.
+/// species. Atoms that fall into a dark state have their transition disabled, and are marked [Dark].
 pub struct RepumpPlugin<T> {
     depump_chance: f64,
     marker: PhantomData<T>,
@@ -33,58 +32,43 @@ impl<T: TransitionComponent> Plugin for RepumpPlugin<T> {
         app.insert_resource(RepumpLoss {
             depump_chance: self.depump_chance,
         });
+        app.register_required_components::<T, BecameDark>();
+        // Shared by the species.
+        if !app.is_plugin_added::<FlagComponentPairing<Dark, BecameDark>>() {
+            app.add_plugins(FlagComponentPairing::<Dark, BecameDark>::default());
+            app.configure_sets(
+                Update,
+                RepumpSet::MakeAtomsDark
+                    // Each species only raises `BecameDark`, so the order does not matter.
+                    .ambiguous_with(RepumpSet::MakeAtomsDark)
+                    .in_set(LaserCoolingSystemsSet::Set)
+                    .after(SimulationSet::Scatter)
+                    .before(SimulationSet::Cleanup),
+            );
+        }
         app.add_systems(
             Update,
-            make_atoms_dark::<T>
-                .in_set(LaserCoolingSystemsSet::Set)
-                .after(SimulationSet::Scatter)
-                // `Dark` must be inserted before atoms are despawned. Nothing else in this step
-                // needs it, so avoid a sync point.
-                .before_ignore_deferred(SimulationSet::Cleanup),
+            make_atoms_dark::<T>.in_set(RepumpSet::MakeAtomsDark),
         );
     }
 }
 
-/// Marks that a transition of this atom is disabled because the atom has fallen into a dark state.
+/// Systems of [RepumpPlugin]
+#[derive(PartialEq, Eq, Clone, Copy, Hash, Debug, SystemSet)]
+pub enum RepumpSet {
+    /// Atoms of every species fall into dark states.
+    MakeAtomsDark,
+}
+
+/// Marks that a transition of this atom is disabled because the atom has fallen into a dark state. Added early in
+/// [SimulationSet::Cleanup] to atoms whose [BecameDark] flag is raised.
 ///
-/// This only records the reason. Whether the atom scatters light is determined by [TransitionStatus]. To repump
-/// an atom, enable the transition again and remove this marker.
-#[derive(Component)]
+/// This only records the reason. Whether the atom scatters light is determined by
+/// [TransitionStatus](super::transition::TransitionStatus). To repump an atom, enable the transition again, remove
+/// this marker, and lower [BecameDark].
+#[derive(Component, Default)]
 #[component(storage = "SparseSet")]
 pub struct Dark;
-
-/// How likely atoms are to be lost into dark states. Inserted by [RepumpPlugin].
-#[derive(Resource)]
-pub struct RepumpLoss {
-    /// Chance in the range 0 to 1 that an atom is depumped after scattering a photon.
-    pub depump_chance: f64,
-}
-
-impl RepumpLoss {
-    /// Randomly decides whether an atom is lost to a dark state, after scattering a number of photons.
-    pub fn if_loss(&self, number_scattering_events: f64) -> bool {
-        let mut rng = rand::rng();
-        let result: f64 = rng.random_range(0.0..1.0);
-        let chance_to_survive = (1.0 - self.depump_chance).powf(number_scattering_events);
-        result >= chance_to_survive
-    }
-}
-
-/// Checks if an atom transitions into a dark state during the current simulation step.
-///
-/// The transition is disabled from the next step onwards, and the atom is marked as [Dark].
-pub fn make_atoms_dark<T: TransitionComponent>(
-    repump: Res<RepumpLoss>,
-    mut atom_query: Query<(Entity, &TotalPhotonsScattered<T>, &mut TransitionStatus<T>)>,
-    mut commands: Commands,
-) {
-    for (ent, num, mut status) in atom_query.iter_mut() {
-        if status.enabled && repump.if_loss(num.total) {
-            status.enabled = false;
-            commands.entity(ent).insert(Dark {});
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -97,6 +81,7 @@ mod tests {
     use crate::laser_cooling::photons_scattered::{
         ActualPhotonsScatteredVector, ScatteringFluctuationsOption,
     };
+    use crate::laser_cooling::transition::TransitionStatus;
     use crate::laser_cooling::{CoolingLight, LaserCoolingPlugin};
     use crate::simulation::SimulationBuilder;
     use crate::species::Strontium88_461;
@@ -207,7 +192,7 @@ mod tests {
             app.insert_resource(RepumpLoss { depump_chance: 0.0 });
             app.world_mut()
                 .entity_mut(atom)
-                .insert(TransitionStatus::<Strontium88_461>::new(true))
+                .insert((TransitionStatus::<Strontium88_461>::new(true), BecameDark(false)))
                 .remove::<Dark>();
             app.update();
             assert!(photons(&app, atom) > 0);
