@@ -2,7 +2,8 @@
 //!
 //! If `benchmark.json` exists, runs the [BenchmarkConfiguration] in it and writes the [BenchmarkResult] to
 //! `benchmark_result.txt`. Otherwise runs a set of benchmarks, on the CPU and the GPU, with one thread and with all of
-//! them, for 10k, 100k and 1M atoms, and prints a table of the results.
+//! them, for 10k atoms (5000 steps), 100k atoms (1000 steps) and 1M atoms (100 steps), and prints a table of the
+//! results.
 //!
 //! The GPU runs need the `gpu` feature: `cargo run --release --features gpu --example benchmark`.
 
@@ -227,20 +228,20 @@ fn main() {
 /// Runs the benchmarks for each number of atoms, number of threads and backend, and prints a table of the results.
 fn benchmark_table() {
     let max_threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let n_steps = 5000;
     let header = [
-        "| Backend | Threads |     Atoms |  ms per step | ns per atom-step |",
-        "|---------|---------|-----------|--------------|------------------|",
+        "| Backend | Threads |     Atoms | Steps |  ms per step | ns per atom-step |",
+        "|---------|---------|-----------|-------|--------------|------------------|",
     ];
-    println!("Each benchmark runs {n_steps} steps of warm-up, then times {n_steps} steps.\n");
+    println!("Each benchmark runs as many steps of warm-up as it times.\n");
     println!("{}\n{}", header[0], header[1]);
     let mut rows = vec![];
-    for n_atoms in [10_000, 100_000, 1_000_000] {
+    // Fewer steps for more atoms, so that the largest runs finish in minutes.
+    for (n_atoms, n_steps) in [(10_000, 5000), (100_000, 1000), (1_000_000, 100)] {
         for n_threads in [1, max_threads] {
             for gpu_accelerated in [false, true] {
                 let backend = if gpu_accelerated { "GPU" } else { "CPU" };
                 let row = if gpu_accelerated && cfg!(not(feature = "gpu")) {
-                    format!("| {backend:<7} | {n_threads:>7} | {n_atoms:>9} | skipped: needs `--features gpu` |")
+                    format!("| {backend:<7} | {n_threads:>7} | {n_atoms:>9} | {n_steps:>5} | skipped: needs `--features gpu` |")
                 } else {
                     match benchmark_in_new_process(BenchmarkConfiguration {
                         n_threads,
@@ -251,13 +252,13 @@ fn benchmark_table() {
                         Some(result) => {
                             let per_step = result.time / n_steps as f64;
                             format!(
-                                "| {backend:<7} | {n_threads:>7} | {n_atoms:>9} | {:>12.3} | {:>16.1} |",
+                                "| {backend:<7} | {n_threads:>7} | {n_atoms:>9} | {n_steps:>5} | {:>12.3} | {:>16.1} |",
                                 per_step * 1e3,
                                 per_step / n_atoms as f64 * 1e9,
                             )
                         }
                         None => format!(
-                            "| {backend:<7} | {n_threads:>7} | {n_atoms:>9} | failed: see above |"
+                            "| {backend:<7} | {n_threads:>7} | {n_atoms:>9} | {n_steps:>5} | failed: see above |"
                         ),
                     }
                 };
