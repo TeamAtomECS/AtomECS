@@ -14,6 +14,7 @@
 pub mod common {
     use atomecs::atom::*;
     use atomecs::clear::*;
+    use atomecs::destructor::*;
     use atomecs::dipole::force::*;
     use atomecs::dipole::*;
     use atomecs::gravity::*;
@@ -29,6 +30,8 @@ pub mod common {
     use atomecs::magnetic::quadrupole::*;
     use atomecs::magnetic::uniform::*;
     use atomecs::magnetic::*;
+    use atomecs::shapes::*;
+    use atomecs::sim_region::*;
 
     atomecs::velocity_verlet_integrate_position_kernel!();
     atomecs::velocity_verlet_integrate_velocity_kernel!();
@@ -61,6 +64,23 @@ pub mod common {
     pub mod clear_magnetic_field_sampler {
         use super::*;
         atomecs::clear_values_kernel!(MagneticFieldSampler);
+    }
+    atomecs::request_removal_outside_region_kernel!();
+    pub mod clear_region_test {
+        use super::*;
+        atomecs::clear_values_kernel!(RegionTest);
+    }
+    pub mod region_sphere {
+        use super::*;
+        atomecs::perform_region_tests_kernel!(Sphere);
+    }
+    pub mod region_cuboid {
+        use super::*;
+        atomecs::perform_region_tests_kernel!(Cuboid);
+    }
+    pub mod region_cylinder {
+        use super::*;
+        atomecs::perform_region_tests_kernel!(Cylinder);
     }
 }
 

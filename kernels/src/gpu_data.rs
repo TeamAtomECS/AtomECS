@@ -146,4 +146,14 @@ pub trait GpuData: Copy + Send + Sync + 'static {
     /// The component has hooks which tell the GPU backend whenever an atom gains or loses it. `#[gpu_component]` adds
     /// them to components. Without them, the GPU backend adds observers, which cost more.
     const HAS_GPU_HOOKS: bool = false;
+    /// For a flag, made by `#[gpu_component(flag)]`: raises it.
+    const RAISE: Option<fn(&mut Self)> = None;
+}
+
+/// A component of one `bool` that kernels only ever raise (set to `true`). Made by `#[gpu_component(flag)]`.
+///
+/// Since a raised flag stays raised, the GPU backend reads flags back by listing the atoms whose flag is raised, and
+/// raising the flag of each on the CPU, rather than copying the value of every atom.
+pub trait Flag {
+    fn is_raised(&self) -> bool;
 }

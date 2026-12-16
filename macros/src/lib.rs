@@ -27,16 +27,24 @@ pub fn per_atom(args: TokenStream, item: TokenStream) -> TokenStream {
 ///
 /// A component gets `on_insert` and `on_remove` hooks, which tell the GPU backend when atoms gain or lose it, so it
 /// cannot have hooks of its own for these.
+///
+/// `#[gpu_component(flag)]` makes a flag: a struct of one `bool`, which kernels only ever raise (set to `true`). It
+/// implements `atomecs::gpu_data::Flag`. The GPU backend reads a flag back by listing the atoms whose flag is raised,
+/// rather than copying the value of every atom.
 #[proc_macro_attribute]
 pub fn gpu_component(args: TokenStream, item: TokenStream) -> TokenStream {
     let item = parse_macro_input!(item as ItemStruct);
-    if !args.is_empty() {
-        let args: Tokens = args.into();
-        return Error::new(args.span(), "expected no arguments")
-            .to_compile_error()
-            .into();
-    }
-    component(item)
+    let is_flag = match args.to_string().as_str() {
+        "" => false,
+        "flag" => true,
+        _ => {
+            let args: Tokens = args.into();
+            return Error::new(args.span(), "expected no arguments, or `flag`")
+                .to_compile_error()
+                .into();
+        }
+    };
+    component(item, is_flag)
         .unwrap_or_else(|e| e.to_compile_error())
         .into()
 }
@@ -45,7 +53,7 @@ fn is(ty: &Type, name: &str) -> bool {
     matches!(ty, Type::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == name))
 }
 
-fn component(mut item: ItemStruct) -> Result<Tokens> {
+fn component(mut item: ItemStruct, is_flag: bool) -> Result<Tokens> {
     let kernel = quote!(::atomecs::per_atom::__kernel);
     let host = quote!(::atomecs::gpu_data);
     let name = item.ident.clone();
@@ -233,7 +241,37 @@ fn component(mut item: ItemStruct) -> Result<Tokens> {
         }
     };
     let (impl_generics, type_generics, where_clause) = item.generics.split_for_impl();
+    // A flag is raised by setting its one `bool`.
+    let (raise, flag) = match is_flag {
+        false => (quote!(), quote!()),
+        true => {
+            let fields: Vec<_> = item.fields.iter().collect();
+            let [field] = fields.as_slice() else {
+                return Err(Error::new(name.span(), "a flag has one field, a `bool`"));
+            };
+            if !is(&field.ty, "bool") || !item.generics.params.is_empty() {
+                return Err(Error::new(name.span(), "a flag has one field, a `bool`"));
+            }
+            let member = field
+                .ident
+                .clone()
+                .map(Member::Named)
+                .unwrap_or(Member::Unnamed(0.into()));
+            (
+                quote!(const RAISE: ::core::option::Option<fn(&mut Self)> = Some(|flag| flag.#member = true);),
+                quote! {
+                    #[cfg(not(target_arch = "spirv"))]
+                    impl #host::Flag for #name {
+                        fn is_raised(&self) -> bool {
+                            self.#member
+                        }
+                    }
+                },
+            )
+        }
+    };
     Ok(quote! {
+        #flag
         #[cfg(not(target_arch = "spirv"))]
         #item
         #[cfg(target_arch = "spirv")]
@@ -254,6 +292,7 @@ fn component(mut item: ItemStruct) -> Result<Tokens> {
                 #name { #(#get),* }
             }
             const HAS_GPU_HOOKS: bool = #is_component;
+            #raise
         }
     })
 }

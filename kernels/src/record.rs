@@ -175,6 +175,8 @@ pub struct Column {
     pub some: fn(&mut World, &[Entity], &mut [u8]) -> bool,
     /// Reads the value of each atom from its slot.
     pub download: fn(&mut World, &[u8]),
+    /// For a [Flag](crate::gpu_data::Flag): raises the flag of these atoms.
+    pub raise: Option<fn(&mut World, &[Entity])>,
     pub watch: Watch,
 }
 
@@ -249,6 +251,17 @@ fn cells<C: GpuData + Component<Mutability = Mutable>>() -> Column {
                     });
             }
         },
+        raise: C::RAISE.is_some().then_some(raise_flags::<C>),
+    }
+}
+
+/// Raises the flag `C` of these atoms.
+fn raise_flags<C: GpuData + Component<Mutability = Mutable>>(w: &mut World, atoms: &[Entity]) {
+    let raise = C::RAISE.expect("only flags are raised");
+    for atom in atoms {
+        if let Some(mut flag) = w.get_mut::<C>(*atom) {
+            raise(&mut flag);
+        }
     }
 }
 

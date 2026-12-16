@@ -17,6 +17,7 @@ pub mod clear;
 pub mod collisions;
 pub mod destructor;
 pub mod dipole;
+pub mod flag;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod gravity;

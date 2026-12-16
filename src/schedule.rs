@@ -325,11 +325,13 @@ mod tests {
                 .count()
         }
 
-        assert_eq!(count_sync_points(build_simulation()), 1);
+        // One after `Initialise`, and one in `Cleanup` so that atoms whose `RemovalRequested` flag was raised are marked
+        // `ToBeDestroyed` before they are removed.
+        assert_eq!(count_sync_points(build_simulation()), 2);
 
         let mut app = build_simulation();
         add_collisions(&mut app);
-        assert_eq!(count_sync_points(app), 3);
+        assert_eq!(count_sync_points(app), 4);
     }
 
     fn push_atoms(mut query: Query<&mut Force>) {

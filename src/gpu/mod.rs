@@ -152,6 +152,7 @@ pub struct Gpu {
     pub int64: bool,
     library: Library,
     scatter: wgpu::ComputePipeline,
+    list_raised: wgpu::ComputePipeline,
     kernels: HashMap<String, Arc<Kernel>>,
     /// Values that are the same for all atoms, with what was last sent
     small: HashMap<Buf, (wgpu::Buffer, Vec<u8>)>,
@@ -228,6 +229,16 @@ const SCATTER: &str = "
   for (var k = 0u; k < words; k++) { column[s * words + k] = values[id.x * words + k]; }
 }";
 
+/// Lists the slots whose flag is raised, in any order.
+const LIST_RAISED: &str = "
+@group(0) @binding(0) var<storage, read> flags: array<u32>;
+@group(0) @binding(1) var<storage, read_write> count: atomic<u32>;
+@group(0) @binding(2) var<storage, read_write> raised: array<u32>;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  if id.x >= arrayLength(&raised) || flags[id.x] == 0u { return; }
+  raised[atomicAdd(&count, 1u)] = id.x;
+}";
+
 /// Most steps that the CPU may run ahead of the GPU
 const AHEAD: usize = 24;
 
@@ -276,8 +287,9 @@ impl Gpu {
             ..Default::default()
         }))
         .expect("could not open the GPU");
-        let (scatter, has, number) = (
+        let (scatter, list_raised, has, number) = (
             compute(&device, SCATTER),
+            compute(&device, LIST_RAISED),
             buffer(&device, 0),
             buffer(&device, 0),
         );
@@ -288,6 +300,7 @@ impl Gpu {
             library: Library::new(&all),
             int64,
             scatter,
+            list_raised,
             kernels: Default::default(),
             small: Default::default(),
             columns: Default::default(),
@@ -998,6 +1011,28 @@ impl Gpu {
         v
     }
 
+    /// The atoms whose flag is raised, from the `flags` column of the first `used` slots. Only these are read back,
+    /// which costs little when few are raised.
+    fn list_raised(&mut self, flags: &wgpu::Buffer, used: usize) -> Vec<Entity> {
+        let count = self.write(&le(&[0]));
+        let raised = buffer(&self.device, used * 4);
+        let mut e = self.device.create_command_encoder(&Default::default());
+        let pipe = self.list_raised.clone();
+        self.run(&mut e, &pipe, &[flags, &count, &raised], used.div_ceil(64));
+        self.submit(e);
+        let word =
+            |bytes: &[u8]| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+        let count = word(&self.read(&count, 4));
+        if count == 0 {
+            return vec![];
+        }
+        self.read(&raised, count as u64 * 4)
+            .chunks_exact(4)
+            .filter_map(|slot| self.slots.get(word(slot)).copied().flatten())
+            .map(|(e, _)| e)
+            .collect()
+    }
+
     /// Copies to Bevy whatever the GPU has changed and the CPU is about to look at. `everything`: [sync] asks for
     /// every component, so values the GPU does not keep are skipped with a warning rather than a panic.
     fn download(&mut self, w: &mut World, want: impl Fn(ComponentId) -> bool, everything: bool) {
@@ -1043,8 +1078,16 @@ impl Gpu {
             if used == 0 {
                 continue;
             }
-            let v = self.read(&b, (used * size) as u64);
-            (info.download)(w, &v);
+            match info.raise {
+                Some(raise) => {
+                    let raised = self.list_raised(&b, used);
+                    raise(w, &raised);
+                }
+                None => {
+                    let v = self.read(&b, (used * size) as u64);
+                    (info.download)(w, &v);
+                }
+            }
             self.columns.get_mut(&d).unwrap().newer = Newer::Neither;
             self.counts.downloads += 1;
         }
