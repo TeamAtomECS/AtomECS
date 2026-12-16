@@ -409,9 +409,11 @@ impl Gpu {
     }
 
     fn flush_inner(&mut self, w: &mut World, kernel_end: KernelEnd) {
-        let ops = canonical(std::mem::take(
-            w.resource_mut::<GpuQueue>().ops.get_mut().unwrap(),
-        ));
+        let ops = {
+            let mut queue = w.resource_mut::<GpuQueue>();
+            queue.spawned_or_despawned.clear();
+            canonical(std::mem::take(queue.ops.get_mut().unwrap()))
+        };
         for o in &ops {
             if let Op::Stage(s) = o {
                 self.library.check(s);
@@ -427,6 +429,32 @@ impl Gpu {
                 _ => vec![],
             })
             .collect();
+        // The functions of this flush: their op index, and how they use their values.
+        let uses_by_function: Vec<(usize, &Vec<Data>, FirstUse)> = ops
+            .iter()
+            .enumerate()
+            .filter_map(|(op_index, o)| match o {
+                Op::Stage(s) => Some((
+                    op_index,
+                    &values_used_by_op[op_index],
+                    match s.clear {
+                        true => FirstUse::Clears,
+                        false => FirstUse::MayRead,
+                    },
+                )),
+                _ => None,
+            })
+            .collect();
+        // How the functions from `op_index` on first use each value.
+        let first_uses = |op_index: usize| -> BTreeMap<Data, FirstUse> {
+            let mut first = BTreeMap::new();
+            for (_, values, first_use) in uses_by_function.iter().filter(|(i, ..)| *i >= op_index) {
+                for value in values.iter() {
+                    first.entry(*value).or_insert(*first_use);
+                }
+            }
+            first
+        };
         let mut next_op_index: usize;
         // Changes to atoms since the last function
         let mut changes = Changes::default();
@@ -451,7 +479,7 @@ impl Gpu {
             next_op_index = op_index;
             match op {
                 Op::Stage(s) => {
-                    self.change(w, &mut changes);
+                    self.change(w, &mut changes, &first_uses(op_index), kernel_end);
                     let mut values = vec![];
                     for (i, a) in s.args.iter().enumerate() {
                         match a.key {
@@ -474,7 +502,7 @@ impl Gpu {
                         dispatch!();
                     }
                     seen.extend(values);
-                    chunk.push(s);
+                    chunk.push(*s);
                 }
                 Op::Spawn(e, n) => {
                     dispatch!();
@@ -528,7 +556,7 @@ impl Gpu {
         }
         next_op_index = values_used_by_op.len();
         dispatch!();
-        self.change(w, &mut changes);
+        self.change(w, &mut changes, &BTreeMap::new(), kernel_end);
         if kernel_end == KernelEnd::EndOfStep {
             // Linked values start again in each step.
             let linked: Vec<Data> = self
@@ -627,8 +655,15 @@ impl Gpu {
         }
     }
 
-    /// Sends new atoms, new components, and which atoms exist.
-    fn change(&mut self, w: &mut World, c: &mut Changes) {
+    /// Sends new atoms, new components, and which atoms exist. `first_uses`: how the functions still to run in this
+    /// flush first use each value; `kernel_end`: where the last kernel of the flush ends.
+    fn change(
+        &mut self,
+        w: &mut World,
+        c: &mut Changes,
+        first_uses: &BTreeMap<Data, FirstUse>,
+        kernel_end: KernelEnd,
+    ) {
         if c.touched.is_empty() && c.inserted.is_empty() && c.new.is_empty() {
             return;
         }
@@ -663,17 +698,25 @@ impl Gpu {
                 &[&l, &v, &self.number],
                 atoms.len().div_ceil(64),
             );
-            // The slot may have belonged to another atom, so every column is set. That includes linked values, if they
-            // are needed later in this step.
+            // The slot may have belonged to another atom, so each value is set, unless it is cleared before it is read:
+            // by a function of this flush, or, as the graph knows, after the flush. That includes linked values, if
+            // they are needed later in this step.
+            let read_before_cleared = |d: &Data, c: &Col| match d.0 {
+                Key::Atom(_) => match first_uses.get(d) {
+                    Some(first_use) => *first_use == FirstUse::MayRead,
+                    None => w.components().get_id(c.info.cpu).is_none_or(|id| {
+                        self.graph.get_scope_of_register(kernel_end, id) == RegisterScope::Persisted
+                    }),
+                },
+                _ => self.earlier.contains(d),
+            };
             let cols: Vec<(wgpu::Buffer, Column, usize)> = self
                 .columns
                 .iter()
                 .filter(|(d, c)| {
                     c.newer != Newer::Cpu
                         && c.size > 0
-                        && (matches!(d.0, Key::Atom(_))
-                            || self.earlier.contains(d)
-                            || self.may_be_read_on_cpu(w, d))
+                        && (read_before_cleared(d, c) || self.may_be_read_on_cpu(w, d))
                 })
                 .filter_map(|(_, c)| c.buf.clone().map(|b| (b, c.info, c.size)))
                 .collect();
@@ -1008,6 +1051,15 @@ impl Gpu {
     }
 }
 
+/// How a function uses a value first, among the functions still to run
+#[derive(Clone, Copy, PartialEq)]
+enum FirstUse {
+    /// The function is [clear_values](crate::clear::clear_values), which sets the value without reading it.
+    Clears,
+    /// The function may read the value.
+    MayRead,
+}
+
 /// Changes to atoms not yet sent to the GPU
 #[derive(Default)]
 struct Changes {
@@ -1024,9 +1076,12 @@ struct Changes {
 /// Bevy, and stay in that order.
 fn canonical(ops: Vec<Op>) -> Vec<Op> {
     let mut out = Vec::with_capacity(ops.len());
-    let mut run: Vec<Stage> = vec![];
-    let finish = |run: &mut Vec<Stage>, out: &mut Vec<Op>| {
+    let mut run: Vec<Box<Stage>> = vec![];
+    let finish = |run: &mut Vec<Box<Stage>>, out: &mut Vec<Op>| {
         let n = run.len();
+        if n == 0 {
+            return;
+        }
         let uses = |s: &Stage| -> Vec<(Key, bool)> {
             s.args
                 .iter()
@@ -1034,7 +1089,7 @@ fn canonical(ops: Vec<Op>) -> Vec<Op> {
                 .map(|a| (a.key, a.write))
                 .collect()
         };
-        let used: Vec<_> = run.iter().map(uses).collect();
+        let used: Vec<_> = run.iter().map(|s| uses(s)).collect();
         let conflict = |i: usize, j: usize| {
             used[i]
                 .iter()
@@ -1065,7 +1120,7 @@ fn canonical(ops: Vec<Op>) -> Vec<Op> {
                 }
             }
         }
-        let mut stages: Vec<Option<Stage>> = run.drain(..).map(Some).collect();
+        let mut stages: Vec<Option<Box<Stage>>> = run.drain(..).map(Some).collect();
         out.extend(
             order
                 .into_iter()

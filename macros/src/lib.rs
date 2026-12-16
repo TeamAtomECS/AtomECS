@@ -2,7 +2,7 @@
 //! `atomecs`, which explains how, and re-exports each derive next to its trait.
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as Tokens};
-use quote::{format_ident, quote};
+use quote::{format_ident, quote, ToTokens};
 use syn::{
     parse::{Parse, ParseStream, Parser},
     parse_macro_input, parse_quote,
@@ -24,6 +24,9 @@ pub fn per_atom(args: TokenStream, item: TokenStream) -> TokenStream {
 ///
 /// Fields can say `#[gpu(unit = METRE / SECOND)]`, the SI unit of the field, and `#[gpu(fixed = 6)]`, to store a vector
 /// that is added to on every step in fixed point, with 6 bits less for the whole number.
+///
+/// A component gets `on_insert` and `on_remove` hooks, which tell the GPU backend when atoms gain or lose it, so it
+/// cannot have hooks of its own for these.
 #[proc_macro_attribute]
 pub fn gpu_component(args: TokenStream, item: TokenStream) -> TokenStream {
     let item = parse_macro_input!(item as ItemStruct);
@@ -62,6 +65,32 @@ fn component(mut item: ItemStruct) -> Result<Tokens> {
     }
     if !kept.is_empty() {
         gpu.attrs.push(parse_quote!(#[derive(#(#kept),*)]));
+    }
+    // Components tell the GPU backend when atoms gain or lose them, through hooks, which cost less than observers.
+    // Resources are left alone.
+    let mut is_component = false;
+    for attr in item.attrs.iter().filter(|a| a.path().is_ident("derive")) {
+        attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("Component") {
+                is_component = true;
+            }
+            Ok(())
+        })?;
+    }
+    for attr in item.attrs.iter().filter(|a| a.path().is_ident("component")) {
+        let tokens = attr.meta.to_token_stream().to_string();
+        if tokens.contains("on_insert") || tokens.contains("on_remove") {
+            return Err(Error::new(
+                attr.span(),
+                "`#[gpu_component]` adds its own `on_insert` and `on_remove` hooks",
+            ));
+        }
+    }
+    if is_component {
+        item.attrs.push(parse_quote!(#[component(
+            on_insert = ::atomecs::record::hook_insert::<Self>,
+            on_remove = ::atomecs::record::hook_remove::<Self>
+        )]));
     }
     let mut has_bool = false;
     for (i, (field, gpu_field)) in item
@@ -224,6 +253,7 @@ fn component(mut item: ItemStruct) -> Result<Tokens> {
             fn get(from: &mut &[u8]) -> Self {
                 #name { #(#get),* }
             }
+            const HAS_GPU_HOOKS: bool = #is_component;
         }
     })
 }

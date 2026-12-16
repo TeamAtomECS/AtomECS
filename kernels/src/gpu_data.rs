@@ -143,4 +143,7 @@ pub trait GpuData: Copy + Send + Sync + 'static {
     fn size() -> usize;
     fn put(&self, out: &mut Vec<u8>);
     fn get(from: &mut &[u8]) -> Self;
+    /// The component has hooks which tell the GPU backend whenever an atom gains or loses it. `#[gpu_component]` adds
+    /// them to components. Without them, the GPU backend adds observers, which cost more.
+    const HAS_GPU_HOOKS: bool = false;
 }

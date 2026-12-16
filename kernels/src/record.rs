@@ -6,8 +6,10 @@ use crate::atom::Atom;
 use crate::gpu_data::GpuData;
 use crate::per_atom::{Linked, PerOther};
 use bevy::ecs::component::Mutable;
-use bevy::ecs::lifecycle::{Insert, Remove};
+use bevy::ecs::entity::EntityHashSet;
+use bevy::ecs::lifecycle::{HookContext, Insert, Remove};
 use bevy::ecs::query::{ArchetypeFilter, QueryFilter};
+use bevy::ecs::world::DeferredWorld;
 use bevy::prelude::*;
 use std::any::TypeId;
 use std::collections::HashSet;
@@ -32,24 +34,46 @@ impl Condition {
     }
 }
 
-/// Tells the GPU backend whenever an atom gains or loses a `C`.
+/// Tells the GPU backend whenever an atom gains or loses a `C`, through observers. Components of `#[gpu_component]` use
+/// [hook_insert] and [hook_remove] instead, which cost much less.
 pub fn watch<C: Component>(world: &mut World) {
-    world.add_observer(
-        |event: On<Insert<C>>, atoms: Query<(), With<Atom>>, queue: Option<ResMut<GpuQueue>>| {
-            let e = event.event().entity;
-            if let (Some(mut queue), true) = (queue, atoms.contains(e)) {
-                queue.push(Op::Insert(e, TypeId::of::<C>()));
-            }
-        },
-    );
-    world.add_observer(
-        |event: On<Remove<C>>, atoms: Query<(), With<Atom>>, queue: Option<ResMut<GpuQueue>>| {
-            let e = event.event().entity;
-            if let (Some(mut queue), true) = (queue, atoms.contains(e)) {
-                queue.push(Op::Remove(e, TypeId::of::<C>()));
-            }
-        },
-    );
+    world.add_observer(|event: On<Insert<C>>, world: DeferredWorld| {
+        let atom = event.event().entity;
+        record_change(world, atom, Op::Insert(atom, TypeId::of::<C>()))
+    });
+    world.add_observer(|event: On<Remove<C>>, world: DeferredWorld| {
+        let atom = event.event().entity;
+        record_change(world, atom, Op::Remove(atom, TypeId::of::<C>()))
+    });
+}
+
+/// The `on_insert` hook that `#[gpu_component]` gives a component: tells the GPU backend that an atom gained it.
+/// Hooks cost much less than observers, which matters as every component of every atom made is inserted.
+pub fn hook_insert<C: Component>(world: DeferredWorld, context: HookContext) {
+    let atom = context.entity;
+    record_change(world, atom, Op::Insert(atom, TypeId::of::<C>()));
+}
+
+/// The `on_remove` hook that `#[gpu_component]` gives a component: tells the GPU backend that an atom lost it.
+pub fn hook_remove<C: Component>(world: DeferredWorld, context: HookContext) {
+    let atom = context.entity;
+    record_change(world, atom, Op::Remove(atom, TypeId::of::<C>()));
+}
+
+/// Records `change`, that `atom` gained or lost a component, unless the GPU backend is not in use, the entity is not
+/// an atom, or the atom was made or removed since the ops were last taken, which covers the change.
+fn record_change(mut world: DeferredWorld, atom: Entity, change: Op) {
+    // Most changes are to atoms being made or removed, so that is checked first, without asking for the queue mutably.
+    match world.get_resource::<GpuQueue>() {
+        Some(queue) if !queue.spawned_or_despawned.contains(&atom) => {}
+        _ => return,
+    }
+    if world
+        .get_entity(atom)
+        .is_ok_and(|entity| entity.contains::<Atom>())
+    {
+        world.resource_mut::<GpuQueue>().push(change);
+    }
 }
 
 /// A component to [watch].
@@ -63,6 +87,13 @@ impl Watch {
         Watch {
             ty: TypeId::of::<C>(),
             add: watch::<C>,
+        }
+    }
+    /// For a component whose hooks already tell the GPU backend about changes, so nothing is added.
+    pub fn by_hooks<C: Component>() -> Self {
+        Watch {
+            ty: TypeId::of::<C>(),
+            add: |_| {},
         }
     }
 }
@@ -183,7 +214,10 @@ fn cells<C: GpuData + Component<Mutability = Mutable>>() -> Column {
     Column {
         cpu: TypeId::of::<C>(),
         name: std::any::type_name::<C>(),
-        watch: Watch::of::<C>(),
+        watch: match C::HAS_GPU_HOOKS {
+            true => Watch::by_hooks::<C>(),
+            false => Watch::of::<C>(),
+        },
         all: |w, out| {
             if C::size() > 0 {
                 for (e, x) in w.query_filtered::<(Entity, &C), With<Atom>>().iter(w) {
@@ -366,7 +400,9 @@ pub fn short_name<T>() -> String {
 
 /// What happened, in order. An atom that was added after a function ran is not seen by that function, as on the CPU.
 pub enum Op {
-    Stage(Stage),
+    /// Boxed, as a stage is large and most ops are not stages: a step that makes many atoms records an insert for
+    /// each of their components.
+    Stage(Box<Stage>),
     /// An atom, and its [AtomNumber](crate::atom::AtomNumber)
     Spawn(Entity, u32),
     Insert(Entity, TypeId),
@@ -387,10 +423,14 @@ pub struct GpuQueue {
     pub watched: HashSet<TypeId>,
     /// Set while the GPU backend removes atoms that kernels have already removed.
     pub quiet: bool,
+    /// Atoms made or removed since the ops were last taken. Their components are not recorded one by one: when the
+    /// GPU backend applies an [Op::Spawn], it finds all the components that the atom has then, and an [Op::Despawn]
+    /// removes them all.
+    pub spawned_or_despawned: EntityHashSet,
 }
 impl GpuQueue {
     pub fn record(&self, stage: Stage) {
-        self.ops.lock().unwrap().push(Op::Stage(stage));
+        self.ops.lock().unwrap().push(Op::Stage(Box::new(stage)));
     }
     pub fn push(&mut self, op: Op) {
         if !self.quiet {

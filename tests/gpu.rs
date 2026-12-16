@@ -247,8 +247,113 @@ fn gpu_matches_cpu_while_replacing_atoms() {
         for ((n, p), (_, q)) in c.iter().zip(g) {
             assert!(
                 (p - q).amax() < 1e-9,
-                "atom {n} at step {step}: {p:?} on the CPU, {q:?} on the GPU"
+                "atom {} at step {}: {:?} on the CPU, {:?} on the GPU",
+                n,
+                step,
+                p,
+                q
             );
         }
     }
+}
+
+/// Final positions and velocities, by atom number, of atoms that gain and lose components while the simulation runs
+fn run_changing_components(gpu: bool) -> Vec<(V<f64>, V<f64>)> {
+    let mut b = SimulationBuilder::default();
+    b.add_plugins(LaserPlugin::<N>);
+    b.add_plugins(LaserCoolingPlugin::<Rubidium87_780D2, N>::default());
+    let mut app = b.build();
+    if gpu {
+        app.add_plugins(atomecs::gpu::GpuPlugin::default());
+    }
+    app.insert_resource(Timestep { delta: 1e-6 });
+    app.insert_resource(ScatteringFluctuationsOption::Off);
+    app.insert_resource(EmissionForceOption::Off);
+    let w = app.world_mut();
+    w.spawn((
+        QuadrupoleField3D::gauss_per_cm(18.2, V::z()),
+        Position::default(),
+    ));
+    for d in [V::x(), -V::x(), V::y(), -V::y()] {
+        w.spawn((
+            GaussianBeam {
+                intersection: V::zeros(),
+                e_radius: 0.01,
+                power: 0.02,
+                direction: d,
+                rayleigh_range: f64::INFINITY,
+                ellipticity: 0.0,
+            },
+            CoolingLight::for_transition::<Rubidium87_780D2>(-6.0, 1),
+        ));
+    }
+    let atoms: Vec<Entity> = (0..100u32)
+        .map(|i| {
+            let r = |k: u32| ((i * 7919 + k * 104729) % 1009) as f64 / 504.5 - 1.0;
+            w.spawn((
+                Atom,
+                NewlyCreated,
+                Force::default(),
+                Mass { value: 87.0 },
+                Position {
+                    pos: V::new(r(1), r(2), r(3)) * 5e-4,
+                },
+                Velocity {
+                    vel: V::new(r(4), r(5), r(6)),
+                },
+            ))
+            .id()
+        })
+        .collect();
+    for step in 0..60 {
+        let w = app.world_mut();
+        for (i, atom) in atoms.iter().enumerate() {
+            // A species, which brings the components that it requires, and a magnetic dipole come and go.
+            match step {
+                10 if i % 2 == 0 => {
+                    w.entity_mut(*atom).insert(Rubidium87_780D2);
+                }
+                20 if i % 3 == 0 => {
+                    w.entity_mut(*atom).insert(MagneticDipole { mFgF: 1.0 });
+                }
+                30 if i % 4 == 0 => {
+                    w.entity_mut(*atom).remove::<MagneticDipole>();
+                }
+                40 if i % 5 == 0 => {
+                    w.entity_mut(*atom).remove::<Rubidium87_780D2>();
+                }
+                _ => {}
+            }
+        }
+        app.update();
+    }
+    if gpu {
+        atomecs::gpu::sync(app.world_mut());
+    }
+    let w = app.world_mut();
+    let mut q = w.query_filtered::<(&AtomNumber, &Position, &Velocity), With<Atom>>();
+    let mut v: Vec<_> = q.iter(w).map(|(n, p, v)| (n.0, p.pos, v.vel)).collect();
+    v.sort_by_key(|x| x.0);
+    v.into_iter().map(|(_, p, v)| (p, v)).collect()
+}
+
+/// Atoms that gain and lose components after they are made move the same way on both backends.
+#[test]
+fn gpu_matches_cpu_while_changing_components() {
+    let (cpu, gpu) = (
+        run_changing_components(false),
+        run_changing_components(true),
+    );
+    assert_eq!(cpu.len(), gpu.len());
+    let mut worst = (0.0f64, 0.0f64);
+    for ((p, v), (q, u)) in cpu.iter().zip(&gpu) {
+        worst.0 = worst.0.max((p - q).amax());
+        worst.1 = worst.1.max((v - u).amax());
+    }
+    println!(
+        "largest difference while changing components: {:e} m, {:e} m/s",
+        worst.0, worst.1
+    );
+    assert!(worst.0 < 1e-8, "positions differ by {:e} m", worst.0);
+    assert!(worst.1 < 1e-5, "velocities differ by {:e} m/s", worst.1);
 }
