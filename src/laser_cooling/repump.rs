@@ -1,6 +1,8 @@
 //! Handling of dark states and repumping
+//!
+//! An atom in a dark state of transition `T` cannot scatter light on it: its
+//! [TransitionStatus](super::transition::TransitionStatus) is disabled. To repump the atom, enable it again.
 
-use crate::flag::FlagComponentPairing;
 use crate::schedule::SimulationSet;
 pub use atomecs_kernels::laser_cooling::repump::*;
 use bevy::prelude::*;
@@ -9,11 +11,11 @@ use std::marker::PhantomData;
 use super::transition::TransitionComponent;
 use super::LaserCoolingSystemsSet;
 
-/// Loses atoms of species `T` into dark states: each photon they scatter may depump them. Add it after the
-/// [LaserCoolingPlugin](super::LaserCoolingPlugin) of `T`.
+/// Loses atoms of species `T` into dark states: each photon they scatter may depump them, which disables their
+/// transition. Add it after the [LaserCoolingPlugin](super::LaserCoolingPlugin) of `T`.
 ///
 /// The chance is kept in the [RepumpLoss] resource, which may be changed during a simulation. It is shared by every
-/// species. Atoms that fall into a dark state have their transition disabled, and are marked [Dark].
+/// species.
 pub struct RepumpPlugin<T> {
     depump_chance: f64,
     marker: PhantomData<T>,
@@ -32,43 +34,15 @@ impl<T: TransitionComponent> Plugin for RepumpPlugin<T> {
         app.insert_resource(RepumpLoss {
             depump_chance: self.depump_chance,
         });
-        app.register_required_components::<T, BecameDark>();
-        // Shared by the species.
-        if !app.is_plugin_added::<FlagComponentPairing<Dark, BecameDark>>() {
-            app.add_plugins(FlagComponentPairing::<Dark, BecameDark>::default());
-            app.configure_sets(
-                Update,
-                RepumpSet::MakeAtomsDark
-                    // Each species only raises `BecameDark`, so the order does not matter.
-                    .ambiguous_with(RepumpSet::MakeAtomsDark)
-                    .in_set(LaserCoolingSystemsSet::Set)
-                    .after(SimulationSet::Scatter)
-                    .before(SimulationSet::Cleanup),
-            );
-        }
         app.add_systems(
             Update,
-            make_atoms_dark::<T>.in_set(RepumpSet::MakeAtomsDark),
+            make_atoms_dark::<T>
+                .in_set(LaserCoolingSystemsSet::Set)
+                .after(SimulationSet::Scatter)
+                .before(SimulationSet::Cleanup),
         );
     }
 }
-
-/// Systems of [RepumpPlugin]
-#[derive(PartialEq, Eq, Clone, Copy, Hash, Debug, SystemSet)]
-pub enum RepumpSet {
-    /// Atoms of every species fall into dark states.
-    MakeAtomsDark,
-}
-
-/// Marks that a transition of this atom is disabled because the atom has fallen into a dark state. Added early in
-/// [SimulationSet::Cleanup] to atoms whose [BecameDark] flag is raised.
-///
-/// This only records the reason. Whether the atom scatters light is determined by
-/// [TransitionStatus](super::transition::TransitionStatus). To repump an atom, enable the transition again, remove
-/// this marker, and lower [BecameDark].
-#[derive(Component, Default)]
-#[component(storage = "SparseSet")]
-pub struct Dark;
 
 #[cfg(test)]
 mod tests {
@@ -175,12 +149,10 @@ mod tests {
             // Only spontaneous emission pushes the atom sideways.
             assert_ne!(force(&app, atom).y, 0.0);
             assert!(status(&app, atom));
-            assert!(!app.world().entity(atom).contains::<Dark>());
 
             app.insert_resource(RepumpLoss { depump_chance: 1.0 });
             app.update();
             assert!(!status(&app, atom));
-            assert!(app.world().entity(atom).contains::<Dark>());
 
             for _ in 0..5 {
                 app.update();
@@ -192,8 +164,7 @@ mod tests {
             app.insert_resource(RepumpLoss { depump_chance: 0.0 });
             app.world_mut()
                 .entity_mut(atom)
-                .insert((TransitionStatus::<Strontium88_461>::new(true), BecameDark(false)))
-                .remove::<Dark>();
+                .insert(TransitionStatus::<Strontium88_461>::new(true));
             app.update();
             assert!(photons(&app, atom) > 0);
             assert!(force(&app, atom).x > 0.0);

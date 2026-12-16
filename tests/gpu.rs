@@ -580,9 +580,10 @@ fn gpu_matches_cpu_in_top_trap() {
 
 const DEPUMP_CHANCE: f64 = 5e-5;
 
-/// For each step, the atom numbers of atoms marked `Dark`; and at the end, whether each atom's transition is enabled.
+/// For each step, the atom numbers of atoms whose transition is disabled; and at the end, whether each atom's
+/// transition is enabled.
 fn run_repump(gpu: bool) -> (Vec<Vec<u32>>, Vec<(u32, bool)>) {
-    use atomecs::laser_cooling::repump::{Dark, RepumpPlugin};
+    use atomecs::laser_cooling::repump::RepumpPlugin;
     use atomecs::laser_cooling::transition::TransitionStatus;
     let mut b = SimulationBuilder::default();
     b.add_plugins(LaserPlugin::<N>);
@@ -629,11 +630,15 @@ fn run_repump(gpu: bool) -> (Vec<Vec<u32>>, Vec<(u32, bool)>) {
     let mut dark = vec![];
     for _ in 0..STEPS {
         app.update();
+        if gpu {
+            atomecs::gpu::sync(app.world_mut());
+        }
         let w = app.world_mut();
         let mut numbers: Vec<u32> = w
-            .query_filtered::<&AtomNumber, With<Dark>>()
+            .query::<(&AtomNumber, &TransitionStatus<Rubidium87_780D2>)>()
             .iter(w)
-            .map(|n| n.0)
+            .filter(|(_, s)| !s.enabled)
+            .map(|(n, _)| n.0)
             .collect();
         numbers.sort();
         dark.push(numbers);

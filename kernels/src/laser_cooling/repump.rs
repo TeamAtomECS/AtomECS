@@ -2,7 +2,7 @@
 
 use super::photons_scattered::TotalPhotonsScattered;
 use super::transition::{TransitionComponent, TransitionStatus};
-use crate::per_atom::{gpu_component, per_atom, Random};
+use crate::per_atom::{per_atom, Random};
 #[allow(unused_imports)]
 use crate::real::{self, Real, Vector3, *};
 
@@ -84,28 +84,16 @@ impl crate::per_atom::__kernel::Stored for RepumpLoss {
     }
 }
 
-/// Raised when a transition of the atom is disabled because the atom fell into a dark state. `RepumpPlugin` then
-/// marks the atom `Dark`.
-///
-/// Raised by kernels, so only lowered by the CPU: to repump an atom, lower this flag as well as enabling the
-/// transition and removing `Dark`.
-#[gpu_component(flag)]
-#[derive(Clone, Copy, Component, Default)]
-pub struct BecameDark(pub bool);
-
-/// Checks if an atom transitions into a dark state during the current simulation step.
-///
-/// The transition is disabled from the next step onwards, and [BecameDark] is raised.
+/// Checks if an atom falls into a dark state of transition `T` during the current simulation step. If it does, the
+/// transition is disabled from the next step onwards.
 #[per_atom]
 pub fn make_atoms_dark<T: TransitionComponent>(
     repump: Res<RepumpLoss>,
     random: &mut Random,
     photons: &TotalPhotonsScattered<T>,
     status: &mut TransitionStatus<T>,
-    became_dark: &mut BecameDark,
 ) {
     if status.enabled && random.uniform() >= repump.survival_chance(photons.total) {
         status.enabled = false;
-        became_dark.0 = true;
     }
 }
