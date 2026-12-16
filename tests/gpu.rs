@@ -168,3 +168,87 @@ fn gpu_matches_cpu() {
     assert!(worst.0 < 1e-8, "positions differ by {:e} m", worst.0);
     assert!(worst.1 < 1e-5, "velocities differ by {:e} m/s", worst.1);
 }
+
+/// Positions of the atoms that a CPU system sees at the start of each step, by atom number
+#[derive(Resource, Default)]
+struct Seen(Vec<Vec<(u32, V<f64>)>>);
+
+fn see(atoms: Query<(&AtomNumber, &Position), With<Atom>>, mut seen: ResMut<Seen>) {
+    let mut now: Vec<_> = atoms.iter().map(|(n, p)| (n.0, p.pos)).collect();
+    now.sort_by_key(|x| x.0);
+    seen.0.push(now);
+}
+
+/// The atoms that [replace] made, oldest first
+#[derive(Resource, Default)]
+struct Made(std::collections::VecDeque<Entity>, u32);
+
+/// Removes the two oldest atoms and makes two new ones, as an atom source and a region would, without looking at atoms.
+fn replace(mut made: ResMut<Made>, mut commands: Commands) {
+    for _ in 0..2 {
+        if let Some(e) = made.0.pop_front() {
+            commands.entity(e).despawn();
+        }
+    }
+    for _ in 0..2 {
+        made.1 += 1;
+        let x = made.1 as f64 * 1e-5;
+        let e = commands
+            .spawn((
+                Atom,
+                NewlyCreated,
+                Force::default(),
+                Mass { value: 87.0 },
+                Position {
+                    pos: V::new(x, -x, 2.0 * x),
+                },
+                Velocity {
+                    vel: V::new(1.0, x * 1e4, -1.0),
+                },
+            ))
+            .id();
+        made.0.push_back(e);
+    }
+}
+
+/// What a CPU system sees at the start of each step, while atoms are replaced
+fn run_replacing(gpu: bool) -> Vec<Vec<(u32, V<f64>)>> {
+    let mut app = SimulationBuilder::default().build();
+    if gpu {
+        app.add_plugins(atomecs::gpu::GpuPlugin::default());
+    }
+    app.insert_resource(Timestep { delta: 1e-6 });
+    app.insert_resource(GravityConfiguration {
+        apply_gravity: true,
+    });
+    app.init_resource::<Seen>();
+    app.init_resource::<Made>();
+    app.add_systems(
+        Update,
+        (
+            see.before(atomecs::schedule::SimulationSet::Move),
+            replace.in_set(atomecs::schedule::SimulationSet::Create),
+        ),
+    );
+    for _ in 0..20 {
+        app.update();
+    }
+    app.world_mut().remove_resource::<Seen>().unwrap().0
+}
+
+/// Atoms made and removed between steps reach the GPU before any CPU system looks at atoms.
+#[test]
+fn gpu_matches_cpu_while_replacing_atoms() {
+    let (cpu, gpu) = (run_replacing(false), run_replacing(true));
+    assert_eq!(cpu.len(), gpu.len());
+    for (step, (c, g)) in cpu.iter().zip(&gpu).enumerate() {
+        let numbers = |v: &Vec<(u32, V<f64>)>| v.iter().map(|x| x.0).collect::<Vec<_>>();
+        assert_eq!(numbers(c), numbers(g), "different atoms at step {step}");
+        for ((n, p), (_, q)) in c.iter().zip(g) {
+            assert!(
+                (p - q).amax() < 1e-9,
+                "atom {n} at step {step}: {p:?} on the CPU, {q:?} on the GPU"
+            );
+        }
+    }
+}
