@@ -56,7 +56,7 @@ impl<T: AtomicTransition + Default + Copy> TransitionComponent for T {}
 /// It is added to new atoms which have the transition, and is enabled by default. An atom scatters no photons
 /// on a disabled transition, and so feels no force from it.
 ///
-/// To record *why* a transition is disabled, add a marker component such as `atomecs::laser_cooling::repump::Dark`.
+/// `RepumpPlugin` disables the transition of atoms that fall into a dark state. Enabling it again repumps the atom.
 #[gpu_component]
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TransitionStatus<T>

@@ -492,3 +492,185 @@ fn gpu_matches_cpu_while_atoms_leave_region() {
         );
     }
 }
+
+/// Final positions and velocities, by atom number, of atoms in a time-orbiting potential: a quadrupole field and a
+/// rotating uniform field.
+fn run_top(gpu: bool, rotating: bool) -> Vec<(u32, V<f64>, V<f64>)> {
+    use atomecs::magnetic::top::UniformFieldRotator;
+    let mut app = SimulationBuilder::default().build();
+    if gpu {
+        app.add_plugins(atomecs::gpu::GpuPlugin::default());
+    }
+    app.insert_resource(Timestep { delta: 1e-6 });
+    let w = app.world_mut();
+    w.spawn((
+        QuadrupoleField3D::gauss_per_cm(100.0, V::z()),
+        Position::default(),
+    ));
+    if rotating {
+        w.spawn((
+            UniformMagneticField::gauss(V::zeros()),
+            Position::default(),
+            UniformFieldRotator {
+                amplitude: 5e-4,
+                frequency: 7.3e3,
+            },
+        ));
+    }
+    for i in 0..100u32 {
+        let r = |k: u32| ((i * 7919 + k * 104729) % 1009) as f64 / 504.5 - 1.0;
+        w.spawn((
+            Atom,
+            Force::default(),
+            Mass { value: 87.0 },
+            MagneticDipole { mFgF: 1.0 },
+            Position {
+                pos: V::new(r(1), r(2), r(3)) * 1e-4,
+            },
+            Velocity {
+                vel: V::new(r(4), r(5), r(6)) * 0.1,
+            },
+        ));
+    }
+    for _ in 0..STEPS {
+        app.update();
+    }
+    if gpu {
+        atomecs::gpu::sync(app.world_mut());
+    }
+    let w = app.world_mut();
+    let mut atoms: Vec<_> = w
+        .query_filtered::<(&AtomNumber, &Position, &Velocity), With<Atom>>()
+        .iter(w)
+        .map(|(n, p, v)| (n.0, p.pos, v.vel))
+        .collect();
+    atoms.sort_by_key(|x| x.0);
+    atoms
+}
+
+/// The rotating field of a TOP trap reaches the GPU each step.
+#[test]
+fn gpu_matches_cpu_in_top_trap() {
+    let (cpu, gpu) = (run_top(false, true), run_top(true, true));
+    assert_eq!(cpu.len(), gpu.len());
+    let without_rotation = run_top(false, false);
+    assert!(
+        cpu.iter()
+            .zip(&without_rotation)
+            .any(|((_, p, _), (_, q, _))| (p - q).amax() > 1e-7),
+        "the rotating field moves the atoms"
+    );
+    for ((n, p, v), (_, q, u)) in cpu.iter().zip(&gpu) {
+        assert!(
+            (p - q).amax() < 1e-9,
+            "atom {}: {:?} on the CPU, {:?} on the GPU",
+            n,
+            p,
+            q
+        );
+        assert!(
+            (v - u).amax() < 1e-5,
+            "atom {}: {:?} on the CPU, {:?} on the GPU",
+            n,
+            v,
+            u
+        );
+    }
+}
+
+const DEPUMP_CHANCE: f64 = 5e-5;
+
+/// For each step, the atom numbers of atoms whose transition is disabled; and at the end, whether each atom's
+/// transition is enabled.
+fn run_repump(gpu: bool) -> (Vec<Vec<u32>>, Vec<(u32, bool)>) {
+    use atomecs::laser_cooling::repump::RepumpPlugin;
+    use atomecs::laser_cooling::transition::TransitionStatus;
+    let mut b = SimulationBuilder::default();
+    b.add_plugins(LaserPlugin::<N>);
+    b.add_plugins(LaserCoolingPlugin::<Rubidium87_780D2, N>::default());
+    b.add_plugins(RepumpPlugin::<Rubidium87_780D2>::new(DEPUMP_CHANCE));
+    let mut app = b.build();
+    if gpu {
+        app.add_plugins(atomecs::gpu::GpuPlugin::default());
+    }
+    app.insert_resource(Timestep { delta: 1e-6 });
+    app.insert_resource(ScatteringFluctuationsOption::Off);
+    app.insert_resource(EmissionForceOption::Off);
+    // The same random numbers on both backends.
+    app.insert_resource(atomecs::random::RandomSeed(7));
+    let w = app.world_mut();
+    for direction in [V::x(), -V::x(), V::y(), -V::y()] {
+        w.spawn((
+            GaussianBeam {
+                intersection: V::zeros(),
+                e_radius: 0.01,
+                power: 0.01,
+                direction,
+                rayleigh_range: f64::INFINITY,
+                ellipticity: 0.0,
+            },
+            CoolingLight::for_transition::<Rubidium87_780D2>(-6.0, 1),
+        ));
+    }
+    for i in 0..200u32 {
+        let r = |k: u32| ((i * 7919 + k * 104729) % 1009) as f64 / 504.5 - 1.0;
+        w.spawn((
+            Atom,
+            Force::default(),
+            Mass { value: 87.0 },
+            Rubidium87_780D2,
+            Position {
+                pos: V::new(r(1), r(2), r(3)) * 1e-3,
+            },
+            Velocity {
+                vel: V::new(r(4), r(5), r(6)),
+            },
+        ));
+    }
+    let mut dark = vec![];
+    for _ in 0..STEPS {
+        app.update();
+        if gpu {
+            atomecs::gpu::sync(app.world_mut());
+        }
+        let w = app.world_mut();
+        let mut numbers: Vec<u32> = w
+            .query::<(&AtomNumber, &TransitionStatus<Rubidium87_780D2>)>()
+            .iter(w)
+            .filter(|(_, s)| !s.enabled)
+            .map(|(n, _)| n.0)
+            .collect();
+        numbers.sort();
+        dark.push(numbers);
+    }
+    if gpu {
+        atomecs::gpu::sync(app.world_mut());
+    }
+    let w = app.world_mut();
+    let mut status: Vec<_> = w
+        .query::<(&AtomNumber, &TransitionStatus<Rubidium87_780D2>)>()
+        .iter(w)
+        .map(|(n, s)| (n.0, s.enabled))
+        .collect();
+    status.sort_by_key(|x| x.0);
+    (dark, status)
+}
+
+/// The same atoms fall into dark states at the same steps on both backends.
+#[test]
+fn gpu_matches_cpu_with_repump_loss() {
+    let ((cpu_dark, cpu_status), (gpu_dark, gpu_status)) = (run_repump(false), run_repump(true));
+    let last = cpu_dark.last().unwrap().len();
+    assert!(
+        last > 10 && last < 190,
+        "some atoms go dark, not all: {}",
+        last
+    );
+    for (step, (c, g)) in cpu_dark.iter().zip(&gpu_dark).enumerate() {
+        assert_eq!(c, g, "different atoms dark after step {}", step);
+    }
+    assert_eq!(cpu_status, gpu_status);
+    for (n, enabled) in &cpu_status {
+        assert_eq!(!enabled, cpu_dark.last().unwrap().contains(n), "atom {}", n);
+    }
+}
