@@ -97,7 +97,7 @@ cpu! {
     ///
     /// Systems defined with [`#[per_atom]`](crate::per_atom) only run for atoms.
     #[derive(Default, Component)]
-    #[component(on_add = number_atom, on_remove = atom_removed)]
+    #[component(on_add = number_atom, on_despawn = atom_despawned, on_remove = atom_removed)]
     #[require(AtomNumber)]
     pub struct Atom;
 
@@ -112,6 +112,10 @@ cpu! {
     struct AtomsCreated(u32);
 
     fn number_atom(mut world: DeferredWorld, context: HookContext) {
+        // The GPU backend finds all the atom's components when it applies the spawn, so inserts are not recorded.
+        if let Some(mut gpu) = world.get_resource_mut::<GpuQueue>() {
+            gpu.spawned_or_despawned.insert(context.entity);
+        }
         // A hook cannot add the resource itself, so use a command. It runs as soon as the atom is complete.
         world.commands().queue(move |world: &mut World| {
             let mut created = world.get_resource_or_init::<AtomsCreated>();
@@ -124,6 +128,14 @@ cpu! {
                 }
             }
         });
+    }
+
+    /// Bevy runs this before the atom loses its other components, and before [atom_removed], so that their removals
+    /// are not recorded: the despawn removes them all.
+    fn atom_despawned(mut world: DeferredWorld, context: HookContext) {
+        if let Some(mut gpu) = world.get_resource_mut::<GpuQueue>() {
+            gpu.spawned_or_despawned.insert(context.entity);
+        }
     }
 
     fn atom_removed(mut world: DeferredWorld, context: HookContext) {
