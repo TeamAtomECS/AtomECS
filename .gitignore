@@ -16,3 +16,4 @@
 *.blend
 *.blend1
 .idea/
+/gpu_accuracy_comparison.md
