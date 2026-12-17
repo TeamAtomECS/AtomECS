@@ -354,11 +354,15 @@ impl Arg {
     }
     /// All grids of type `T`. The argument holds only the [version](crate::field::version) of the field; its bytes
     /// are kept in the queue, and only made again when the version changes.
-    pub fn field<T: crate::field::Grid>(queue: &GpuQueue, version: u64, grids: &[&T]) -> Arg {
+    pub fn field<T: crate::field::Grid>(
+        queue: &GpuQueue,
+        version: u64,
+        grids: &[&T::Component],
+    ) -> Arg {
         let mut fields = queue.fields.lock().unwrap();
         let kept = fields.entry(TypeId::of::<T>()).or_default();
         if kept.0 != version || kept.1.is_empty() {
-            *kept = (version, Arc::new(crate::field::gpu_bytes(grids)));
+            *kept = (version, Arc::new(crate::field::gpu_bytes::<T>(grids)));
         }
         Arg {
             key: Key::Field(TypeId::of::<T>()),

@@ -752,9 +752,13 @@ fn gpu_matches_cpu_with_repump_loss() {
     }
 }
 
-/// Every atom's magnetic field, by atom number, in two grids: one gives the value of the cell, and the edge outside;
-/// the other blends values, and nothing outside. Halfway through, the second grid changes.
-fn run_grids(gpu: bool) -> (Vec<(u32, V<f64>)>, Vec<(u32, V<f64>)>) {
+/// Every atom's magnetic field, its Jacobian and the atom's velocity, by atom number.
+type GridSamples = Vec<(u32, V<f64>, nalgebra::Matrix3<f64>, V<f64>)>;
+
+/// Samples halfway through and at the end, with two grids: one gives the value of the cell, and the edge outside, and
+/// has Jacobians, calculated from its field; the other blends values, gives nothing outside, and has no Jacobians.
+/// Halfway through, the second grid changes. Atoms start at rest, and only the Jacobians give them a force.
+fn run_grids(gpu: bool) -> (GridSamples, GridSamples) {
     use atomecs::field::{Interpolation, Padding};
     use atomecs::magnetic::grid::*;
     use atomecs::magnetic::MagneticFieldSampler;
@@ -780,16 +784,19 @@ fn run_grids(gpu: bool) -> (Vec<(u32, V<f64>)>, Vec<(u32, V<f64>)>) {
             extent_cells: V::new(cells[0], cells[1], cells[2]),
             grid: values,
             interpolation,
+            jacobians: None,
             padding,
         }
     };
     let w = app.world_mut();
-    w.spawn(grid(
+    let mut with_jacobians = grid(
         [4, 5, 6],
         V::zeros(),
         Interpolation::None,
         Padding::ClampToEdge,
-    ));
+    );
+    with_jacobians.calculate_jacobians();
+    w.spawn(with_jacobians);
     let blended = w
         .spawn(grid(
             [5, 3, 7],
@@ -804,8 +811,12 @@ fn run_grids(gpu: bool) -> (Vec<(u32, V<f64>)>, Vec<(u32, V<f64>)>) {
         w.spawn((
             Atom,
             Mass { value: 87.0 },
+            MagneticDipole { mFgF: 1.0 },
             Position {
-                pos: V::new(r(1) * 1.5e-3, r(2) * 2e-3, r(3) * 3e-3),
+                pos: V::new(r(1) * 1.5e-3, r(2) * 2e-3, r(3) * 3e-3)
+                    // Off the boundaries of cells, as atoms move, and a nanometre apart could
+                    // be in different cells on the two backends
+                    + V::new(1.7e-5, 2.3e-5, 3.1e-5),
             },
             Velocity { vel: V::zeros() },
             Force::default(),
@@ -817,9 +828,9 @@ fn run_grids(gpu: bool) -> (Vec<(u32, V<f64>)>, Vec<(u32, V<f64>)>) {
         }
         let w = app.world_mut();
         let mut atoms: Vec<_> = w
-            .query_filtered::<(&AtomNumber, &MagneticFieldSampler), With<Atom>>()
+            .query_filtered::<(&AtomNumber, &MagneticFieldSampler, &Velocity), With<Atom>>()
             .iter(w)
-            .map(|(n, s)| (n.0, s.field))
+            .map(|(n, s, v)| (n.0, s.field, s.jacobian, v.vel))
             .collect();
         atoms.sort_by_key(|x| x.0);
         atoms
@@ -839,14 +850,15 @@ fn run_grids(gpu: bool) -> (Vec<(u32, V<f64>)>, Vec<(u32, V<f64>)>) {
     (before, fields(&mut app))
 }
 
-/// Grids are sampled the same on both backends, and a grid that changes reaches the GPU.
+/// Grids, and the Jacobians of those that have them, are sampled the same on both backends, and a grid that changes
+/// reaches the GPU.
 #[test]
 fn gpu_matches_cpu_in_magnetic_grids() {
     let (cpu, gpu) = (run_grids(false), run_grids(true));
     for (cpu, gpu) in [(&cpu.0, &gpu.0), (&cpu.1, &gpu.1)] {
         assert_eq!(cpu.len(), gpu.len());
         // Kernels sample in `f32`.
-        for ((n, b), (_, c)) in cpu.iter().zip(gpu) {
+        for ((n, b, j, v), (_, c, k, u)) in cpu.iter().zip(gpu) {
             assert!(
                 (b - c).amax() <= 1e-6 * b.amax(),
                 "atom {}: {:?} on the CPU, {:?} on the GPU",
@@ -854,13 +866,33 @@ fn gpu_matches_cpu_in_magnetic_grids() {
                 b,
                 c
             );
+            assert!(
+                (j - k).amax() <= 1e-5 * j.amax(),
+                "atom {}: Jacobian {} on the CPU, {} on the GPU",
+                n,
+                j,
+                k
+            );
+            assert!(
+                (v - u).amax() <= 1e-4 * v.amax() + 1e-12,
+                "atom {}: velocity {:?} on the CPU, {:?} on the GPU",
+                n,
+                v,
+                u
+            );
         }
     }
     assert!(
         cpu.0
             .iter()
             .zip(&cpu.1)
-            .any(|((_, b), (_, c))| (b - c).amax() > 1e-5),
+            .any(|((_, b, ..), (_, c, ..))| (b - c).amax() > 1e-5),
         "the change to the grid changes the field"
+    );
+    assert!(
+        cpu.1
+            .iter()
+            .all(|(_, _, j, v)| j.amax() > 0.0 && v.amax() > 0.0),
+        "Jacobians give every atom a force"
     );
 }

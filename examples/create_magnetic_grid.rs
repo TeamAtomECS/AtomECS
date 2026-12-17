@@ -15,6 +15,7 @@ fn main() {
         extent_cells: Vector3::new(1, 1, 1),
         position: Vector3::new(0.0, 0.0, 0.0),
         grid: vec![Vector3::new(1.0, 1.0, 1.0)],
+        jacobians: None,
         interpolation: Interpolation::None,
         padding: Padding::ClampToEdge,
     };
