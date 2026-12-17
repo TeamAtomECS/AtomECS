@@ -1,87 +1,11 @@
 //! Implements systems to integrate trajectories.
 
-use crate::atom::*;
-use crate::constant;
+use crate::atom::{Atom, Force};
 use crate::clear::clear_values;
+use crate::random::RandomSeed;
 use crate::schedule::configure_simulation_sets;
-use bevy::ecs::batching::BatchingStrategy;
+pub use atomecs_kernels::integrator::*;
 use bevy::prelude::*;
-
-/// Tracks the number of the current integration step.
-#[derive(Resource, Default)]
-pub struct Step {
-    pub n: u64,
-}
-
-/// The timestep used for the integration.
-///
-/// The duration of the timestep should be sufficiently small to resolve the fastest timescale of motion,
-/// otherwise significant numerical errors will accumulate during the integration.
-/// For a typical magneto-optical trap simulation, the timestep should be around 1us.
-/// Decreasing the timestep further will not improve the accuracy, and will require more integration steps
-/// to simulate the same total simulation time.
-#[derive(Resource)]
-pub struct Timestep {
-    /// Duration of the simulation timestep, in SI units of seconds.
-    pub delta: f64,
-}
-impl Default for Timestep {
-    fn default() -> Self {
-        Timestep { delta: 1.0e-6 }
-    }
-}
-
-#[derive(Resource, Clone)]
-pub struct AtomECSBatchStrategy(pub BatchingStrategy);
-impl Default for AtomECSBatchStrategy {
-    fn default() -> Self {
-        AtomECSBatchStrategy(BatchingStrategy::fixed(1024))
-    }
-}
-
-/// Integrates position using a velocity-verlet integration approach.
-/// Stores the value of [Force] from the previous frame in the [OldForce] component.
-///
-/// The timestep duration is specified by the [Timestep] system resource.
-fn velocity_verlet_integrate_position(
-    batch_strategy: Res<AtomECSBatchStrategy>,
-    timestep: Res<Timestep>,
-    mut step: ResMut<Step>,
-    mut query: Query<(&mut Position, &mut OldForce, &Velocity, &Force, &Mass)>,
-) {
-    step.n += 1;
-    let dt = timestep.delta;
-
-    query
-        .par_iter_mut()
-        .batching_strategy(batch_strategy.0.clone())
-        .for_each(|(mut pos, mut old_force, vel, force, mass)| {
-            pos.pos =
-                pos.pos + vel.vel * dt + force.force / (constant::AMU * mass.value) / 2.0 * dt * dt;
-            old_force.0 = *force;
-        });
-}
-
-/// Integrates velocity using the velocity-verlet method, and the average of `Force` this frame and `OldForce` from the previous frame.
-///
-/// The timestep duration is specified by the [Timestep] system resource
-pub(crate) fn velocity_verlet_integrate_velocity(
-    batch_strategy: Res<AtomECSBatchStrategy>,
-    timestep: Res<Timestep>,
-    mut query: Query<(&mut Velocity, &Force, &OldForce, &Mass)>,
-) {
-    let dt = timestep.delta;
-    query
-        .par_iter_mut()
-        .batching_strategy(batch_strategy.0.clone())
-        .for_each(|(mut vel, force, old_force, mass)| {
-            vel.vel += (force.force + old_force.0.force) / (constant::AMU * mass.value) / 2.0 * dt;
-        });
-}
-
-/// Stores the value of the force calculation from the previous frame.
-#[derive(Component, Default)]
-pub struct OldForce(Force);
 
 #[derive(Debug, Hash, PartialEq, Eq, Clone, SystemSet)]
 pub enum IntegrationSet {
@@ -96,15 +20,19 @@ impl Plugin for IntegrationPlugin {
         app.world_mut().insert_resource(AtomECSBatchStrategy::default());
         app.world_mut().insert_resource(Step::default());
         app.world_mut().insert_resource(Timestep::default());
+        app.init_resource::<RandomSeed>();
         app.register_required_components::<Atom, OldForce>();
         // The two halves of the integrator sandwich the systems which add to `Force`, see `SimulationSet::Forces`.
         configure_simulation_sets(app);
         app.add_systems(Update, (
-            velocity_verlet_integrate_position.in_set(IntegrationSet::BeginIntegration),
-            // Force is zero at the start of each step, before systems add to it.
-            clear_values::<Force>
-                .in_set(IntegrationSet::BeginIntegration)
-                .after(velocity_verlet_integrate_position),
+            (
+                increment_step,
+                velocity_verlet_integrate_position,
+                // Force is zero at the start of each step, before systems add to it.
+                clear_values::<Force>,
+            )
+                .chain()
+                .in_set(IntegrationSet::BeginIntegration),
             velocity_verlet_integrate_velocity.in_set(IntegrationSet::EndIntegration),
         ));
     }
@@ -113,6 +41,8 @@ impl Plugin for IntegrationPlugin {
 pub mod tests {
     #[allow(unused_imports)]
     use super::*;
+    #[allow(unused_imports)]
+    use crate::{atom::*, constant};
     #[allow(unused_imports)]
     use nalgebra::Vector3;
 
@@ -151,9 +81,7 @@ pub mod tests {
 
         let test_entity = app
             .world_mut()
-            .spawn(Position {
-                pos: Vector3::new(0.0, 0.0, 0.0),
-            })
+            .spawn((Atom, Position::default()))
             .insert(Velocity {
                 vel: Vector3::new(0.0, 0.0, 0.0),
             })

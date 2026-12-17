@@ -210,14 +210,14 @@ impl ScheduleBuildPass for CheckForceSystemsPass {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::atom::{Mass, Position, Velocity};
-    use crate::constant::AMU;
-    use crate::integrator::{IntegrationPlugin, OldForce, Timestep};
+    use crate::atom::{Atom, Mass, Position, Velocity};
     use crate::atom_sources::{AtomSourcePlugin, VelocityCap};
     use crate::collisions::{
         ApplyCollisionsOption, CollisionParameters, CollisionPlugin, CollisionsTracker,
     };
+    use crate::constant::AMU;
     use crate::dipole::DipolePlugin;
+    use crate::integrator::{IntegrationPlugin, OldForce, Timestep};
     use crate::laser::gaussian::GaussianBeam;
     use crate::laser::LaserPlugin;
     use crate::laser_cooling::{repump::RepumpPlugin, LaserCoolingPlugin};
@@ -233,7 +233,8 @@ mod tests {
 
     const N: usize = 6;
 
-    #[derive(Component)]
+    #[crate::gpu_component]
+    #[derive(Component, Clone, Copy)]
     struct UserField<const ID: usize>;
     impl<const ID: usize> AnalyticField for UserField<ID> {
         fn get_field(&self, _origin: Vector3<f64>, _field_point: Vector3<f64>) -> Vector3<f64> {
@@ -324,11 +325,13 @@ mod tests {
                 .count()
         }
 
-        assert_eq!(count_sync_points(build_simulation()), 1);
+        // One after `Initialise`, and one in `Cleanup` so that atoms whose `RemovalRequested` flag was raised are marked
+        // `ToBeDestroyed` before they are removed.
+        assert_eq!(count_sync_points(build_simulation()), 2);
 
         let mut app = build_simulation();
         add_collisions(&mut app);
-        assert_eq!(count_sync_points(app), 3);
+        assert_eq!(count_sync_points(app), 4);
     }
 
     fn push_atoms(mut query: Query<&mut Force>) {
@@ -374,6 +377,7 @@ mod tests {
         let atom = app
             .world_mut()
             .spawn((
+                Atom,
                 Position::default(),
                 Velocity {
                     vel: Vector3::zeros(),

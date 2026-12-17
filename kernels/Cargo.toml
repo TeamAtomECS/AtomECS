@@ -1,0 +1,33 @@
+[package]
+name = "atomecs-kernels"
+description = "Per-atom physics of AtomECS. Use the `atomecs` crate instead, which includes this one."
+repository = "https://github.com/TeamAtomECS/AtomECS"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+atomecs-macros = { version = "0.1.0", path = "../macros" }
+
+[features]
+# Only for building GPU kernels: use 64-bit integers, for GPUs that have them. See `kernels/shaders`.
+int64 = []
+
+[target.'cfg(target_arch = "spirv")'.dependencies]
+spirv-std = "0.11.0"
+
+[target.'cfg(not(target_arch = "spirv"))'.dependencies]
+bevy = { version = "0.20.1", default-features = false, features = ["multi_threaded"] }
+# Bevy's derive macros name `bevy_ecs` when `bevy` is not an ordinary dependency.
+bevy_ecs = "0.20.1"
+nalgebra = { version = "0.33.2", features = ["serde-serialize"] }
+rand = "0.9.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_arrays = "0.2.0"
+
+[dev-dependencies]
+assert_approx_eq = "1.1.0"
+
+[lints.rust]
+# rust-gpu sets `target_arch = "spirv"`
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_arch, values("spirv"))'] }

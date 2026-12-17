@@ -1,26 +1,14 @@
 //! Calculation and initialization of laser quantities, eg intensities and indexing.
 
-pub(crate) mod cache;
-pub mod frame;
-pub mod gaussian;
-pub mod index;
-pub mod intensity;
-pub mod intensity_gradient;
+pub use atomecs_kernels::laser::*;
 
 use crate::atom::Atom;
+use crate::per_atom::{others_changed, reset_linked};
 use crate::schedule::configure_simulation_sets;
 use bevy::prelude::*;
-
-pub const DEFAULT_BEAM_LIMIT: usize = 16;
-
-/// Indicates that a laser should be included for intensity calculations.
-#[derive(Component)]
-#[component(storage = "SparseSet")]
-pub struct RequiresIntensityCalculation;
-/// Indicates that a laser should be included for intensity gradient calculations.
-#[derive(Component)]
-#[component(storage = "SparseSet")]
-pub struct RequiresIntensityGradientCalculation;
+use index::LaserIndex;
+use intensity::{LaserIntensitySampler, LaserIntensitySamplers};
+use intensity_gradient::{LaserIntensityGradientSampler, LaserIntensityGradientSamplers};
 
 /// This plugin provides basic functionality for laser beams, such as calculating laser intensity.
 ///
@@ -38,8 +26,14 @@ impl<const N: usize> Plugin for LaserPlugin<N> {
                 index::index_lasers::<N>
                     .in_set(LaserSystemsSet::SamplersReady)
                     .in_set(LaserSystemsSet::IndexLasers),
-                intensity::initialise_laser_intensity_samplers::<N>
-                    .in_set(LaserSystemsSet::SamplersReady),
+                reset_linked::<LaserIntensitySampler, N>
+                    .run_if(others_changed::<LaserIndex, RequiresIntensityCalculation>)
+                    .in_set(LaserSystemsSet::SamplersReady)
+                    .after(LaserSystemsSet::IndexLasers),
+                reset_linked::<LaserIntensityGradientSampler, N>
+                    .run_if(others_changed::<LaserIndex, RequiresIntensityGradientCalculation>)
+                    .in_set(LaserSystemsSet::SamplersReady)
+                    .after(LaserSystemsSet::IndexLasers),
                 intensity::sample_laser_intensities::<N, RequiresIntensityCalculation>
                     .after(LaserSystemsSet::SamplersReady),
                 intensity_gradient::sample_gaussian_laser_intensity_gradient::<
@@ -51,16 +45,8 @@ impl<const N: usize> Plugin for LaserPlugin<N> {
                 .in_set(LaserSystemsSet::Set),
         );
         // Every atom samples the intensity of each beam at its position.
-        app.register_required_components_with::<Atom, intensity::LaserIntensitySamplers<N>>(|| {
-            intensity::LaserIntensitySamplers {
-                contents: [intensity::LaserIntensitySampler::default(); N],
-            }
-        });
-        app.register_required_components_with::<Atom, intensity_gradient::LaserIntensityGradientSamplers<N>>(
-            || intensity_gradient::LaserIntensityGradientSamplers {
-                contents: [intensity_gradient::LaserIntensityGradientSampler::default(); N],
-            },
-        );
+        app.register_required_components::<Atom, LaserIntensitySamplers<N>>();
+        app.register_required_components::<Atom, LaserIntensityGradientSamplers<N>>();
     }
 }
 
@@ -75,15 +61,11 @@ pub mod tests {
     #[allow(unused_imports)]
     use super::*;
 
-    /// Test samplers are added to [NewlyCreated] entities.
+    /// Test atoms carry laser samplers.
     #[test]
     fn test_components_added_to_new_atoms() {
         use crate::{
             integrator::AtomECSBatchStrategy,
-            laser::{
-                intensity::LaserIntensitySamplers,
-                intensity_gradient::LaserIntensityGradientSamplers,
-            },
         };
         const LASER_SIZE: usize = 4;
 

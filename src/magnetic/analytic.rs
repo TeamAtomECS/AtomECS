@@ -3,86 +3,13 @@
 //! To use your own field, implement [AnalyticField] for a component, and add an [AnalyticFieldPlugin] for it.
 
 use super::{
-    grid::sample_magnetic_grids, uniform::UniformMagneticField, MagneticFieldSampler,
-    MagneticSystemsSet, MagneticsPlugin, NO_STEP,
+    grid::sample_magnetic_grids, uniform::UniformMagneticField, MagneticSystemsSet,
+    MagneticsPlugin, NO_STEP,
 };
-use crate::{atom::Position, integrator::AtomECSBatchStrategy, schedule::SimulationSet};
+use crate::schedule::SimulationSet;
+pub use atomecs_kernels::magnetic::analytic::*;
 use bevy::prelude::*;
-use nalgebra::{Matrix3, Vector3};
 use std::marker::PhantomData;
-
-pub trait AnalyticField {
-    /// Calculates the magnetic field.
-    ///
-    /// # Arguments
-    ///
-    /// `origin`: position of the centre of the field, m
-    ///
-    /// `field_point`: position at which to calculate the field, m
-    fn get_field(&self, origin: Vector3<f64>, field_point: Vector3<f64>) -> Vector3<f64>;
-
-    /// Calculates the exact Jacobian of the field, if it has a simple form. Element `(i, j)` is `dB_i / dx_j`, in T/m.
-    ///
-    /// Returns `None` by default. The Jacobian is then found numerically by [numerical_jacobian].
-    ///
-    /// Arguments are those of [AnalyticField::get_field].
-    fn get_jacobian(
-        &self,
-        _origin: Vector3<f64>,
-        _field_point: Vector3<f64>,
-    ) -> Option<Matrix3<f64>> {
-        None
-    }
-}
-
-/// Finds the Jacobian of a field from the difference in field a distance `step` (in m) either side of `field_point`.
-///
-/// The result is only correct if the field's gradient is nearly constant over `step`.
-pub fn numerical_jacobian(
-    field: &impl AnalyticField,
-    origin: Vector3<f64>,
-    field_point: Vector3<f64>,
-    step: f64,
-) -> Matrix3<f64> {
-    let mut jacobian = Matrix3::<f64>::zeros();
-    for i in 0..3 {
-        let mut pos_plus_dr = field_point;
-        let mut pos_minus_dr = field_point;
-        pos_plus_dr[i] += step;
-        pos_minus_dr[i] -= step;
-
-        let b_plus_dr = field.get_field(origin, pos_plus_dr);
-        let b_minus_dr = field.get_field(origin, pos_minus_dr);
-        jacobian.set_column(i, &((b_plus_dr - b_minus_dr) / (2.0 * step)));
-    }
-    jacobian
-}
-
-/// Adds contributions from a given field type to the [MagneticFieldSampler] components.
-///
-/// `GRADIENT_STEP_NM` is described in [AnalyticFieldPlugin].
-pub fn calculate_field_contributions<T, const GRADIENT_STEP_NM: u32>(
-    fields_query: Query<(&Position, &T)>,
-    mut samplers_query: Query<(&Position, &mut MagneticFieldSampler)>,
-    batch_strategy: Res<AtomECSBatchStrategy>,
-) where
-    T: AnalyticField + Component,
-{
-    for (origin, field) in fields_query.iter() {
-        samplers_query
-            .par_iter_mut()
-            .batching_strategy(batch_strategy.0.clone())
-            .for_each(|(pos, mut sampler)| {
-                sampler.field += field.get_field(origin.pos, pos.pos);
-                sampler.jacobian += field
-                    .get_jacobian(origin.pos, pos.pos)
-                    .unwrap_or_else(|| {
-                        let step = GRADIENT_STEP_NM as f64 * 1.0e-9;
-                        numerical_jacobian(field, origin.pos, pos.pos, step)
-                    });
-            });
-    }
-}
 
 /// Adds a user-defined [AnalyticField] to the simulation. Requires the [MagneticsPlugin].
 ///
@@ -103,8 +30,9 @@ pub fn calculate_field_contributions<T, const GRADIENT_STEP_NM: u32>(
 /// # use bevy::prelude::*;
 /// # use nalgebra::Vector3;
 /// /// A field which increases with the square of distance along x.
-/// #[derive(Component)]
-/// struct Bump(f64);
+/// #[atomecs::gpu_component]
+/// #[derive(Component, Clone, Copy)]
+/// struct Bump(#[gpu(unit = TESLA / (METRE * METRE))] f64);
 /// impl AnalyticField for Bump {
 ///     fn get_field(&self, origin: Vector3<f64>, field_point: Vector3<f64>) -> Vector3<f64> {
 ///         Vector3::new(0.0, 0.0, self.0 * (field_point - origin).x.powi(2))
@@ -128,7 +56,7 @@ struct UserFields;
 
 impl<T, const GRADIENT_STEP_NM: u32> Plugin for AnalyticFieldPlugin<T, GRADIENT_STEP_NM>
 where
-    T: AnalyticField + Component,
+    T: AnalyticField + Component + crate::gpu_data::GpuData,
 {
     fn build(&self, app: &mut App) {
         const {
@@ -157,10 +85,13 @@ where
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::atom::{Atom, Position};
+    use crate::integrator::AtomECSBatchStrategy;
     use crate::magnetic::quadrupole::{QuadrupoleField2D, QuadrupoleField3D};
     use crate::magnetic::uniform::UniformMagneticField;
+    use crate::magnetic::MagneticFieldSampler;
     use assert_approx_eq::assert_approx_eq;
-    use nalgebra::Unit;
+    use nalgebra::{Unit, Vector3};
 
     /// The exact Jacobians must agree with the field they belong to.
     #[test]
@@ -195,7 +126,8 @@ pub mod tests {
     }
 
     /// `B_z = x^3`, so the gradient found with step `h` is too large by exactly `h^2`.
-    #[derive(Component)]
+    #[crate::gpu_component]
+    #[derive(Component, Clone, Copy)]
     struct Cubic;
     impl AnalyticField for Cubic {
         fn get_field(&self, origin: Vector3<f64>, field_point: Vector3<f64>) -> Vector3<f64> {
@@ -214,6 +146,7 @@ pub mod tests {
         let atom = app
             .world_mut()
             .spawn((
+                Atom,
                 Position {
                     pos: Vector3::new(0.1, 0.0, 0.0),
                 },

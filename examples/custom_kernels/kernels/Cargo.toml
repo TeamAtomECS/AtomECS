@@ -1,0 +1,28 @@
+[package]
+name = "custom_kernels_physics"
+description = "Physics of the custom_kernels example: compiled for the CPU as usual, and into GPU kernels by the app's build.rs."
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+# `dylib` for the GPU kernels, `rlib` for the app.
+crate-type = ["dylib", "rlib"]
+
+[dependencies]
+# Named `atomecs`, as AtomECS's macros refer to it by that name.
+atomecs = { package = "atomecs-kernels", path = "../../../kernels" }
+
+[target.'cfg(target_arch = "spirv")'.dependencies]
+spirv-std = "0.11.0"
+
+# Bevy is only there when compiling for the CPU.
+[target.'cfg(not(target_arch = "spirv"))'.dependencies]
+bevy = { version = "0.20.1", default-features = false }
+bevy_ecs = "0.20.1"
+
+[lints.rust]
+unexpected_cfgs = { level = "allow" }
+
+# Built on its own by `cargo-gpu`, with the toolchain that rust-gpu needs.
+[workspace]

@@ -1,20 +1,20 @@
 //! Handling of dark states and repumping
+//!
+//! An atom in a dark state of transition `T` cannot scatter light on it: its
+//! [TransitionStatus](super::transition::TransitionStatus) is disabled. To repump the atom, enable it again.
 
-use crate::laser_cooling::photons_scattered::TotalPhotonsScattered;
 use crate::schedule::SimulationSet;
+pub use atomecs_kernels::laser_cooling::repump::*;
 use bevy::prelude::*;
-use rand;
-use rand::Rng;
 use std::marker::PhantomData;
 
-use super::transition::{TransitionComponent, TransitionStatus};
+use super::transition::TransitionComponent;
 use super::LaserCoolingSystemsSet;
 
-/// Loses atoms of species `T` into dark states: each photon they scatter may depump them. Add it after the
-/// [LaserCoolingPlugin](super::LaserCoolingPlugin) of `T`.
+/// Loses atoms of species `T` into dark states: each photon they scatter may depump them, which disables their
+/// transition. Add it after the [LaserCoolingPlugin](super::LaserCoolingPlugin) of `T`.
 ///
-/// The chance is kept in the [RepumpLoss] resource, which may be changed during a simulation. It is shared by every
-/// species.
+/// The chance is kept in the [RepumpLoss]`<T>` resource, which may be changed during a simulation.
 pub struct RepumpPlugin<T> {
     depump_chance: f64,
     marker: PhantomData<T>,
@@ -30,59 +30,14 @@ impl<T> RepumpPlugin<T> {
 }
 impl<T: TransitionComponent> Plugin for RepumpPlugin<T> {
     fn build(&self, app: &mut App) {
-        app.insert_resource(RepumpLoss {
-            depump_chance: self.depump_chance,
-        });
+        app.insert_resource(RepumpLoss::<T>::new(self.depump_chance));
         app.add_systems(
             Update,
             make_atoms_dark::<T>
                 .in_set(LaserCoolingSystemsSet::Set)
                 .after(SimulationSet::Scatter)
-                // `Dark` must be inserted before atoms are despawned. Nothing else in this step
-                // needs it, so avoid a sync point.
-                .before_ignore_deferred(SimulationSet::Cleanup),
+                .before(SimulationSet::Cleanup),
         );
-    }
-}
-
-/// Marks that a transition of this atom is disabled because the atom has fallen into a dark state.
-///
-/// This only records the reason. Whether the atom scatters light is determined by [TransitionStatus]. To repump
-/// an atom, enable the transition again and remove this marker.
-#[derive(Component)]
-#[component(storage = "SparseSet")]
-pub struct Dark;
-
-/// How likely atoms are to be lost into dark states. Inserted by [RepumpPlugin].
-#[derive(Resource)]
-pub struct RepumpLoss {
-    /// Chance in the range 0 to 1 that an atom is depumped after scattering a photon.
-    pub depump_chance: f64,
-}
-
-impl RepumpLoss {
-    /// Randomly decides whether an atom is lost to a dark state, after scattering a number of photons.
-    pub fn if_loss(&self, number_scattering_events: f64) -> bool {
-        let mut rng = rand::rng();
-        let result: f64 = rng.random_range(0.0..1.0);
-        let chance_to_survive = (1.0 - self.depump_chance).powf(number_scattering_events);
-        result >= chance_to_survive
-    }
-}
-
-/// Checks if an atom transitions into a dark state during the current simulation step.
-///
-/// The transition is disabled from the next step onwards, and the atom is marked as [Dark].
-pub fn make_atoms_dark<T: TransitionComponent>(
-    repump: Res<RepumpLoss>,
-    mut atom_query: Query<(Entity, &TotalPhotonsScattered<T>, &mut TransitionStatus<T>)>,
-    mut commands: Commands,
-) {
-    for (ent, num, mut status) in atom_query.iter_mut() {
-        if status.enabled && repump.if_loss(num.total) {
-            status.enabled = false;
-            commands.entity(ent).insert(Dark {});
-        }
     }
 }
 
@@ -97,6 +52,7 @@ mod tests {
     use crate::laser_cooling::photons_scattered::{
         ActualPhotonsScatteredVector, ScatteringFluctuationsOption,
     };
+    use crate::laser_cooling::transition::TransitionStatus;
     use crate::laser_cooling::{CoolingLight, LaserCoolingPlugin};
     use crate::simulation::SimulationBuilder;
     use crate::species::Strontium88_461;
@@ -107,7 +63,7 @@ mod tests {
     #[test]
     fn test_if_loss() {
         let count = |depump_chance: f64, photons: f64| {
-            let repump = RepumpLoss { depump_chance };
+            let repump = RepumpLoss::<Strontium88_461>::new(depump_chance);
             (0..100_000).filter(|_| repump.if_loss(photons)).count() as f64 / 100_000.0
         };
         assert_eq!(count(0.0, 10.0), 0.0);
@@ -190,12 +146,10 @@ mod tests {
             // Only spontaneous emission pushes the atom sideways.
             assert_ne!(force(&app, atom).y, 0.0);
             assert!(status(&app, atom));
-            assert!(!app.world().entity(atom).contains::<Dark>());
 
-            app.insert_resource(RepumpLoss { depump_chance: 1.0 });
+            app.insert_resource(RepumpLoss::<Strontium88_461>::new(1.0));
             app.update();
             assert!(!status(&app, atom));
-            assert!(app.world().entity(atom).contains::<Dark>());
 
             for _ in 0..5 {
                 app.update();
@@ -204,15 +158,30 @@ mod tests {
             }
 
             // Repump
-            app.insert_resource(RepumpLoss { depump_chance: 0.0 });
+            app.insert_resource(RepumpLoss::<Strontium88_461>::new(0.0));
             app.world_mut()
                 .entity_mut(atom)
-                .insert(TransitionStatus::<Strontium88_461>::new(true))
-                .remove::<Dark>();
+                .insert(TransitionStatus::<Strontium88_461>::new(true));
             app.update();
             assert!(photons(&app, atom) > 0);
             assert!(force(&app, atom).x > 0.0);
         }
+    }
+
+    /// Each transition has its own chance of depumping.
+    #[test]
+    fn test_each_transition_has_its_own_depump_chance() {
+        use crate::species::Rubidium87_780D2;
+        let mut app = App::new();
+        app.add_plugins(RepumpPlugin::<Strontium88_461>::new(0.1));
+        app.add_plugins(RepumpPlugin::<Rubidium87_780D2>::new(0.2));
+        let chance = |app: &App| {
+            (
+                app.world().resource::<RepumpLoss<Strontium88_461>>().depump_chance,
+                app.world().resource::<RepumpLoss<Rubidium87_780D2>>().depump_chance,
+            )
+        };
+        assert_eq!(chance(&app), (0.1, 0.2));
     }
 
     /// No photons are counted from a laser which has been removed.
