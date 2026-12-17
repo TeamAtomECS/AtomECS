@@ -193,13 +193,13 @@ cpu! {
                 assert!(self.extent_cells[i] > 0, "a grid needs at least one cell along each axis");
                 self.extent_cells[i] as u32
             };
-            GridShape {
-                corner: self.position - self.extent_spatial / 2.0,
-                size: self.extent_spatial,
-                cells: [cells(0), cells(1), cells(2)],
-                interpolation: self.interpolation,
-                padding: self.padding,
-            }
+            GridShape::new(
+                self.position - self.extent_spatial / 2.0,
+                self.extent_spatial,
+                [cells(0), cells(1), cells(2)],
+                self.interpolation,
+                self.padding,
+            )
         }
 
         /// The field of this grid at `pos`, as its [interpolation](Interpolation) and [padding](Padding) say

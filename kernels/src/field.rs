@@ -66,6 +66,9 @@ pub struct GridShape {
     pub cells: [u32; 3],
     pub interpolation: Interpolation,
     pub padding: Padding,
+    /// Cells per unit of length along x, y and z, so that sampling multiplies rather than divides. Made by
+    /// [GridShape::new].
+    pub cells_per_length: Vector3,
 }
 
 /// A value that grids can hold: one that can be blended with others.
@@ -145,12 +148,11 @@ impl FieldValue for Matrix3 {
     }
 }
 
-/// The position along one axis, in cells from the lowest corner, kept within a cell of the grid so that it can be
-/// turned into an integer.
+/// The position along one axis, in cells from the lowest corner. Turning it into an integer is safe for positions
+/// within 2^31 cells of the grid.
 #[inline(always)]
-fn in_cells(position: Real, corner: Real, size: Real, cells: u32) -> Real {
-    let u = (position - corner) / size * cells as Real;
-    u.max(-1.0).min(cells as Real + 1.0)
+fn in_cells(position: Real, corner: Real, cells_per_length: Real) -> Real {
+    (position - corner) * cells_per_length
 }
 
 /// The cell at `u` cells from the lowest corner, or the nearest one inside the grid.
@@ -193,6 +195,28 @@ fn cells_either_side(u: Real, cells: u32) -> (u32, u32, Real) {
 }
 
 impl GridShape {
+    #[inline(always)]
+    pub fn new(
+        corner: Vector3,
+        size: Vector3,
+        cells: [u32; 3],
+        interpolation: Interpolation,
+        padding: Padding,
+    ) -> Self {
+        GridShape {
+            corner,
+            size,
+            cells,
+            interpolation,
+            padding,
+            cells_per_length: Vector3::new(
+                cells[0] as Real / size.x,
+                cells[1] as Real / size.y,
+                cells[2] as Real / size.z,
+            ),
+        }
+    }
+
     /// Where the value of a cell is kept: cells are ordered by x, then y, then z, so that z varies fastest.
     #[inline(always)]
     pub fn index(&self, x: u32, y: u32, z: u32) -> usize {
@@ -203,9 +227,9 @@ impl GridShape {
     #[inline(always)]
     pub fn sample<V: FieldValue>(&self, position: Vector3, value: impl Fn(usize) -> V) -> V {
         let u = [
-            in_cells(position.x, self.corner.x, self.size.x, self.cells[0]),
-            in_cells(position.y, self.corner.y, self.size.y, self.cells[1]),
-            in_cells(position.z, self.corner.z, self.size.z, self.cells[2]),
+            in_cells(position.x, self.corner.x, self.cells_per_length.x),
+            in_cells(position.y, self.corner.y, self.cells_per_length.y),
+            in_cells(position.z, self.corner.z, self.cells_per_length.z),
         ];
         let outside = |u: Real, cells: u32| u < 0.0 || u > cells as Real;
         if self.padding == Padding::Zero
@@ -405,19 +429,19 @@ impl<'a, T: Grid> Field<'a, T> {
         while g < grids {
             let h = 1 + g * HEADER_WORDS;
             let real = |at: usize| f32::from_bits(self.word(h + at));
-            let shape = GridShape {
-                corner: Vector3::new(real(0), real(1), real(2)),
-                size: Vector3::new(real(3), real(4), real(5)),
-                cells: [self.word(h + 6), self.word(h + 7), self.word(h + 8)],
-                interpolation: match self.word(h + 9) {
+            let shape = GridShape::new(
+                Vector3::new(real(0), real(1), real(2)),
+                Vector3::new(real(3), real(4), real(5)),
+                [self.word(h + 6), self.word(h + 7), self.word(h + 8)],
+                match self.word(h + 9) {
                     0 => Interpolation::None,
                     _ => Interpolation::Trilinear,
                 },
-                padding: match self.word(h + 10) {
+                match self.word(h + 10) {
                     0 => Padding::ClampToEdge,
                     _ => Padding::Zero,
                 },
-            };
+            );
             let start = self.word(h + 11) as usize;
             total = total.plus(shape.sample(position, move |i| {
                 T::Value::read(|at| self.word(at), start + i * T::Value::WORDS)
