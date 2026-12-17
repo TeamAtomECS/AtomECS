@@ -20,7 +20,7 @@ exclude = ["kernels/shaders", "examples/custom_kernels"]
 default-members = [".", "kernels", "kernels/build", "macros"]
 
 [dependencies]
-atomecs-kernels = { version = "0.1.0", path = "kernels" }
+atomecs-kernels = { version = "0.9.0", path = "kernels" }
 # `multi_threaded` is opt-in when default features are disabled; without it `par_iter` runs on a single thread.
 bevy = { version = "0.20.1", default-features = false, features = ["bevy_log", "multi_threaded"] }
 nalgebra = { version = "0.33.2", features = ["serde-serialize"] }
@@ -65,7 +65,7 @@ required-features = ["gpu"]
 
 [build-dependencies]
 # Builds the GPU kernels, with the `gpu` feature. See `build.rs`.
-atomecs-build = { version = "0.1.0", path = "kernels/build" }
+atomecs-build = { version = "0.9.0", path = "kernels/build" }
 
 [dev-dependencies]
 criterion = "0.6"
