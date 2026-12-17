@@ -603,13 +603,19 @@ fn system(attributes: Tokens, mut item: ItemFn) -> Result<Tokens> {
     let version = |a: &Arg| hidden(&format!("{}_version", a.name));
     let field_params = with(Role::Field).map(|a| {
         let (name, ty) = (&a.name, &a.ty);
-        quote!(#name: #lib::Query<(#lib::Entity, #lib::Ref<'static, #ty>), #lib::Without<#lib::Atom>>,)
+        quote! {
+            #name: #lib::Query<
+                (#lib::Entity, #lib::Ref<'static, <#ty as #lib::Grid>::Component>),
+                #lib::Without<#lib::Atom>,
+            >,
+        }
     });
     // The grids of each field, gathered once rather than for every atom
     let fields = with(Role::Field).map(|a| {
         let (name, ty, grids, version) = (&a.name, &a.ty, grids(a), version(a));
         quote! {
-            let #grids: ::std::vec::Vec<&#ty> = #name.iter().map(|(_, g)| g.into_inner()).collect();
+            let #grids: ::std::vec::Vec<&<#ty as #lib::Grid>::Component> =
+                #name.iter().map(|(_, g)| g.into_inner()).collect();
             let #version = #lib::field_version(#name.iter().map(|(e, g)| (e, g.last_changed())));
             let #name = #lib::Field::new(&#grids);
         }

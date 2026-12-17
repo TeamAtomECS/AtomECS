@@ -1,18 +1,22 @@
 //! Fields: values given on grids over space, which `#[per_atom]` functions sample at each atom's position.
 //!
 //! A grid is a component of an entity that is not an atom, such as
-//! [PrecalculatedMagneticFieldGrid](crate::magnetic::grid::PrecalculatedMagneticFieldGrid), that implements [Grid]. A
-//! `#[per_atom]` function takes all grids of one type as an argument `grids: &Field<MyGrid>`, and calls
-//! [Field::sample]. A function may take several fields, of different types.
+//! [PrecalculatedMagneticFieldGrid](crate::magnetic::grid::PrecalculatedMagneticFieldGrid). Each kind of value that
+//! grids hold is a type that implements [Grid]: the magnetic field is `PrecalculatedMagneticFieldGrid` itself, and its
+//! Jacobian [PrecalculatedMagneticGridJacobian](crate::magnetic::grid::PrecalculatedMagneticGridJacobian). A
+//! `#[per_atom]` function takes all grids of one kind as an argument `grids: &Field<MyGrid>`, and calls
+//! [Field::sample]. A function may take several fields.
 //!
 //! ```ignore
 //! #[per_atom]
 //! fn sample_magnetic_grids(
-//!     grids: &Field<PrecalculatedMagneticFieldGrid>,
+//!     fields: &Field<PrecalculatedMagneticFieldGrid>,
+//!     jacobians: &Field<PrecalculatedMagneticGridJacobian>,
 //!     position: &Position,
 //!     sampler: &mut MagneticFieldSampler,
 //! ) {
-//!     sampler.field += grids.sample(position.pos);
+//!     sampler.field += fields.sample(position.pos);
+//!     sampler.jacobian += jacobians.sample(position.pos);
 //! }
 //! ```
 //!
@@ -23,7 +27,7 @@
 //! one buffer, in `f32` and the units of kernels, and only sent again when a grid is added, changed or removed.
 #[allow(unused_imports)]
 use crate::real::*;
-use crate::real::{Real, Vector3};
+use crate::real::{Matrix3, Real, Vector3};
 
 cpu! {
     use serde::{Deserialize, Serialize};
@@ -107,6 +111,37 @@ impl FieldValue for Vector3 {
             f32::from_bits(word(at + 1)),
             f32::from_bits(word(at + 2)),
         )
+    }
+}
+
+impl FieldValue for Matrix3 {
+    #[inline(always)]
+    fn zero() -> Self {
+        Matrix3::zeros()
+    }
+    #[inline(always)]
+    fn plus(self, other: Self) -> Self {
+        self + other
+    }
+    #[inline(always)]
+    fn times(self, factor: Real) -> Self {
+        self * factor
+    }
+    /// By column, as in kernels
+    #[cfg(not(target_arch = "spirv"))]
+    fn put(&self, unit: f64, out: &mut Vec<u8>) {
+        crate::gpu_data::Leaf::put(self, unit, None, out)
+    }
+    #[cfg(target_arch = "spirv")]
+    const WORDS: usize = 9;
+    #[cfg(target_arch = "spirv")]
+    #[inline(always)]
+    fn read(word: impl Fn(usize) -> u32, at: usize) -> Self {
+        let mut m = Matrix3::zeros();
+        m.set_column(0, &Vector3::read(&word, at));
+        m.set_column(1, &Vector3::read(&word, at + 3));
+        m.set_column(2, &Vector3::read(&word, at + 6));
+        m
     }
 }
 
@@ -222,28 +257,57 @@ impl GridShape {
 const HEADER_WORDS: usize = 12;
 
 cpu! {
-    /// A component that gives values on a grid, for a [Field].
-    pub trait Grid: bevy::prelude::Component {
+    /// One set of values on grids, which a [Field] samples: those of a component, such as the magnetic field of a
+    /// [PrecalculatedMagneticFieldGrid](crate::magnetic::grid::PrecalculatedMagneticFieldGrid). A component may
+    /// give several, each its own type, such as the field and its Jacobian.
+    pub trait Grid: Send + Sync + 'static {
+        /// The component of the entities that hold the grids
+        type Component: bevy::prelude::Component;
         type Value: FieldValue;
         /// The SI unit of the values, in the units of kernels: one of [crate::real::gpu_unit]
         const UNIT: f64;
         /// Where the grid is and how it is sampled, in SI units
-        fn shape(&self) -> GridShape;
-        /// The value of each cell, at its [index](GridShape::index)
-        fn values(&self) -> &[Self::Value];
+        fn shape(grid: &Self::Component) -> GridShape;
+        /// The value of each cell, at its [index](GridShape::index), or `None` if this grid has none, in which case
+        /// it is left out.
+        fn values(grid: &Self::Component) -> Option<&[Self::Value]>;
     }
 
-    /// All grids of type `T`, which a `#[per_atom]` function samples. See [crate::field].
+    /// The shape and values of each grid of `T` that has values. Panics if a grid has the wrong number of values,
+    /// rather than read past them.
+    fn grids_with_values<'a, T: Grid>(
+        grids: &[&'a T::Component],
+    ) -> Vec<(GridShape, &'a [T::Value])> {
+        grids.iter().filter_map(|g| {
+            let (shape, values) = (T::shape(g), T::values(g)?);
+            let cells = shape.cells.iter().map(|n| *n as usize).product::<usize>();
+            assert!(
+                values.len() == cells,
+                "a grid of `{}` has {} values, but {} cells",
+                std::any::type_name::<T>(),
+                values.len(),
+                cells
+            );
+            Some((shape, values))
+        }).collect()
+    }
+
+    /// All grids of `T`, which a `#[per_atom]` function samples. See [crate::field].
     pub struct Field<'a, T: Grid> {
         /// Each grid's shape, made once rather than for every atom, and its values
         grids: Vec<(GridShape, &'a [T::Value])>,
     }
     impl<'a, T: Grid> Field<'a, T> {
         #[inline]
-        pub fn new(grids: &[&'a T]) -> Self {
+        pub fn new(grids: &[&'a T::Component]) -> Self {
             Field {
-                grids: grids.iter().map(|g| (g.shape(), g.values())).collect(),
+                grids: grids_with_values::<T>(grids),
             }
+        }
+        /// Whether there are no grids with values
+        #[inline]
+        pub fn is_empty(&self) -> bool {
+            self.grids.is_empty()
         }
         /// The sum of the values of every grid at `position`
         #[inline]
@@ -259,16 +323,16 @@ cpu! {
 
     /// The buffer of a field for kernels: the number of grids, a header for each, then their values, in the units of
     /// kernels.
-    pub fn gpu_bytes<T: Grid>(grids: &[&T]) -> Vec<u8> {
+    pub fn gpu_bytes<T: Grid>(grids: &[&T::Component]) -> Vec<u8> {
         use crate::real::gpu_unit::METRE;
+        let grids = grids_with_values::<T>(grids);
         let mut values = vec![];
         let mut headers = vec![];
         let mut start = 1 + grids.len() * HEADER_WORDS;
         headers.extend((grids.len() as u32).to_le_bytes());
-        for grid in grids {
-            let shape = grid.shape();
+        for (shape, grid_values) in grids {
             let first = values.len();
-            for v in grid.values() {
+            for v in grid_values {
                 v.put(T::UNIT, &mut values);
             }
             let corner = shape.corner * METRE;
@@ -325,6 +389,11 @@ impl<'a, T: Grid> Field<'a, T> {
     #[inline(always)]
     fn word(&self, at: usize) -> u32 {
         unsafe { *self.words.index(at) }
+    }
+    /// Whether there are no grids with values
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.word(0) == 0
     }
     /// The sum of the values of every grid at `position`
     #[inline(always)]
