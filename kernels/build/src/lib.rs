@@ -46,8 +46,9 @@ impl KernelSet {
 }
 
 /// Builds the crate of kernels in the directory `kernel_crate` (relative to the package whose `build.rs` calls this)
-/// into `OUT_DIR`, as `<crate name>.spv`, with `_` for any `-` in the name. Tells Cargo to run the build script again whenever the crate, or any local
-/// crate it uses, changes. Panics, stopping the build, if the kernels cannot be built.
+/// into `OUT_DIR`, as `<crate name>.spv`, with `_` for any `-` in the name. Tells Cargo to run the build script again
+/// whenever a source file of the kernels changes, including those of local crates they use, such as AtomECS from a
+/// path. Panics, stopping the build, if the kernels cannot be built.
 pub fn build_kernels(kernel_crate: &str) {
     build_kernel_sets(kernel_crate, &[KernelSet::Plain]);
 }
@@ -57,34 +58,44 @@ pub fn build_kernel_sets(kernel_crate: &str, sets: &[KernelSet]) {
     let manifest_dir = PathBuf::from(env("CARGO_MANIFEST_DIR"));
     let kernel_crate = manifest_dir.join(kernel_crate);
     let out_dir = PathBuf::from(env("OUT_DIR"));
-    for dir in local_crates(&kernel_crate) {
-        println!("cargo:rerun-if-changed={}", dir.join("src").display());
+    let work_dir = work_dir(&out_dir);
+    for file in ["Cargo.toml", "Cargo.lock"] {
         println!(
             "cargo:rerun-if-changed={}",
-            dir.join("Cargo.toml").display()
+            kernel_crate.join(file).display()
         );
     }
-    println!(
-        "cargo:rerun-if-changed={}",
-        kernel_crate.join("Cargo.lock").display()
-    );
-    let name = crate_name(&kernel_crate);
+    let mut watched = std::collections::BTreeSet::new();
     for set in sets {
-        let built = compile(&kernel_crate, *set, &work_dir(&out_dir));
-        let file = out_dir.join(set.file_name(&name));
-        std::fs::copy(&built, &file).unwrap_or_else(|e| {
+        let built = compile(&kernel_crate, *set, &work_dir);
+        for source in sources(&built.dep_info, &work_dir) {
+            if watched.insert(source.clone()) {
+                println!("cargo:rerun-if-changed={}", source.display());
+            }
+        }
+        let file = out_dir.join(set.file_name(&built.crate_name));
+        std::fs::copy(&built.spv, &file).unwrap_or_else(|e| {
             panic!(
                 "could not copy kernels from {} to {}: {e}",
-                built.display(),
+                built.spv.display(),
                 file.display()
             )
         });
     }
 }
 
-/// Compiles one set of kernels from the crate of kernels in `kernel_crate` with `cargo-gpu`, working in `work_dir`, and
-/// returns the file of kernels.
-pub fn compile(kernel_crate: &Path, set: KernelSet, work_dir: &Path) -> PathBuf {
+/// A set of kernels compiled by [compile]
+pub struct Compiled {
+    /// The file of kernels
+    pub spv: PathBuf,
+    /// The name of the crate of kernels, with `_` for each `-`, as Rust spells it
+    pub crate_name: String,
+    /// The file, written by Cargo, that lists every file the kernels were compiled from
+    pub dep_info: PathBuf,
+}
+
+/// Compiles one set of kernels from the crate of kernels in `kernel_crate` with `cargo-gpu`, working in `work_dir`.
+pub fn compile(kernel_crate: &Path, set: KernelSet, work_dir: &Path) -> Compiled {
     // Apart for each crate and set, as two build scripts may build at once. Cargo keeps the shared target directory
     // safe itself.
     let output = work_dir.join(format!(
@@ -139,13 +150,66 @@ pub fn compile(kernel_crate: &Path, set: KernelSet, work_dir: &Path) -> PathBuf 
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.extension().is_some_and(|e| e == "spv"))
         .collect();
-    match spv.as_slice() {
+    let spv = match spv.as_slice() {
         [file] => file.clone(),
         _ => panic!(
             "expected one file of kernels from {}, found {spv:?}",
             kernel_crate.display()
         ),
+    };
+    let crate_name = spv.file_stem().unwrap().to_string_lossy().into_owned();
+    // Cargo writes it next to the kernels it builds, in `<target>/spirv-builder/<GPU target>/release`.
+    let dep_info_name = format!("{crate_name}.spv.d");
+    let dep_info = std::fs::read_dir(work_dir.join("target").join("spirv-builder"))
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.unwrap().path().join("release").join(&dep_info_name))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| {
+            panic!(
+                "found no {dep_info_name} for the kernels in {}",
+                kernel_crate.display()
+            )
+        });
+    Compiled {
+        spv,
+        crate_name,
+        dep_info,
     }
+}
+
+/// The files listed in the dep-info file `dep_info` that can change: not those built in `work_dir`, nor those of
+/// packages Cargo downloaded.
+fn sources(dep_info: &Path, work_dir: &Path) -> Vec<PathBuf> {
+    let text = std::fs::read_to_string(dep_info)
+        .unwrap_or_else(|e| panic!("could not read {}: {e}", dep_info.display()));
+    let mut files = vec![];
+    // Each line is `<target>: <file> <file> ...`, with a backslash before any space in a path.
+    for line in text.lines() {
+        let Some((_, list)) = line.split_once(": ") else {
+            continue;
+        };
+        let list = list.replace("\\ ", "\n");
+        for file in list.split(' ').filter(|f| !f.is_empty()) {
+            let file = PathBuf::from(file.replace('\n', " "));
+            let in_cargo_home = ["registry", "git"]
+                .iter()
+                .any(|dir| file.starts_with(cargo_home().join(dir)));
+            if !file.starts_with(work_dir) && !in_cargo_home {
+                files.push(file);
+            }
+        }
+    }
+    files
+}
+
+/// Where Cargo keeps the packages it downloads
+fn cargo_home() -> PathBuf {
+    std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo")))
+        .or_else(|| std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join(".cargo")))
+        .unwrap_or_default()
 }
 
 fn env(name: &str) -> String {
@@ -164,66 +228,6 @@ pub fn work_dir(out_dir: &Path) -> PathBuf {
         .and_then(|profile| profile.parent())
         .unwrap_or(out_dir);
     target.join("atomecs-kernels")
-}
-
-/// The name of the crate of kernels, as Rust spells it: with `_` for each `-` in the name of its package.
-fn crate_name(kernel_crate: &Path) -> String {
-    metadata(kernel_crate)["packages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| {
-            Path::new(p["manifest_path"].as_str().unwrap()) == kernel_crate.join("Cargo.toml")
-        })
-        .map(|p| p["name"].as_str().unwrap().replace('-', "_"))
-        .expect("the crate of kernels is not in its own metadata")
-}
-
-/// The directories of the crate of kernels and of every local crate it depends on, such as AtomECS itself when it is
-/// used from a path.
-fn local_crates(kernel_crate: &Path) -> Vec<PathBuf> {
-    metadata(kernel_crate)["packages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|p| p["source"].is_null())
-        .map(|p| {
-            Path::new(p["manifest_path"].as_str().unwrap())
-                .parent()
-                .unwrap()
-                .to_path_buf()
-        })
-        .collect()
-}
-
-fn metadata(kernel_crate: &Path) -> serde_json::Value {
-    let mut command = Command::new("cargo");
-    command
-        .args([
-            "metadata",
-            "--format-version",
-            "1",
-            "--offline",
-            "--manifest-path",
-        ])
-        .arg(kernel_crate.join("Cargo.toml"));
-    for variable in [
-        "RUSTC",
-        "RUSTUP_TOOLCHAIN",
-        "CARGO_ENCODED_RUSTFLAGS",
-        "RUSTFLAGS",
-    ] {
-        command.env_remove(variable);
-    }
-    let result = command.output().expect("could not run `cargo metadata`");
-    if !result.status.success() {
-        panic!(
-            "`cargo metadata` failed for the crate of kernels in {}:\n{}",
-            kernel_crate.display(),
-            String::from_utf8_lossy(&result.stderr)
-        );
-    }
-    serde_json::from_slice(&result.stdout).unwrap()
 }
 
 /// FNV-1a, 64 bits, in hexadecimal: a short name made from a path.
