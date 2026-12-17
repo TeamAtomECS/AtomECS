@@ -121,8 +121,9 @@ fn in_cells(position: Real, corner: Real, size: Real, cells: u32) -> Real {
 /// The cell at `u` cells from the lowest corner, or the nearest one inside the grid.
 #[inline(always)]
 fn nearest_cell(u: Real, cells: u32) -> u32 {
-    let below = u.floor();
-    if below < 0.0 {
+    // Truncation, as `u` is at least -1: below 0, it is the first cell either way.
+    let below = u as i32;
+    if below < 0 {
         0
     } else if below as u32 >= cells {
         cells - 1
@@ -131,11 +132,23 @@ fn nearest_cell(u: Real, cells: u32) -> u32 {
     }
 }
 
+/// The whole number at or below `x`, for `x` of a size that fits in an `i32`. Truncation is one instruction, where
+/// `floor` may call a function on the CPU.
+#[inline(always)]
+fn floor(x: Real) -> Real {
+    let truncated = x as i32 as Real;
+    if truncated > x {
+        truncated - 1.0
+    } else {
+        truncated
+    }
+}
+
 /// The two cells whose centres are either side of `u`, and the weight of the upper one
 #[inline(always)]
 fn cells_either_side(u: Real, cells: u32) -> (u32, u32, Real) {
     let from_first_centre = u - 0.5;
-    let below = from_first_centre.floor();
+    let below = floor(from_first_centre);
     let weight = from_first_centre - below;
     (
         nearest_cell(below + 0.5, cells),
@@ -226,12 +239,14 @@ cpu! {
         grids: Vec<(GridShape, &'a [T::Value])>,
     }
     impl<'a, T: Grid> Field<'a, T> {
+        #[inline]
         pub fn new(grids: &[&'a T]) -> Self {
             Field {
                 grids: grids.iter().map(|g| (g.shape(), g.values())).collect(),
             }
         }
         /// The sum of the values of every grid at `position`
+        #[inline]
         pub fn sample(&self, position: impl Into<Vector3>) -> T::Value {
             let position = position.into();
             let mut total = T::Value::zero();
