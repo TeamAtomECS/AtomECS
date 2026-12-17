@@ -175,6 +175,8 @@ pub struct Gpu {
     queue: wgpu::Queue,
     /// The name of the adapter
     pub name: String,
+    /// The driver of the adapter, its version, and the graphics API it is used through, such as Vulkan
+    pub driver: String,
     /// Whether kernels use 64-bit integers
     pub int64: bool,
     library: Library,
@@ -356,6 +358,10 @@ impl Gpu {
             device,
             queue,
             name: adapter.get_info().name,
+            driver: {
+                let info = adapter.get_info();
+                format!("{} {} ({:?})", info.driver, info.driver_info, info.backend)
+            },
             library: Library::new(&all),
             int64,
             scatter,

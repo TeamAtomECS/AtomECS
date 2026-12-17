@@ -59,6 +59,10 @@ required-features = ["gpu"]
 name = "gpu_mot"
 required-features = ["gpu"]
 
+[[example]]
+name = "gpu_accuracy_comparison"
+required-features = ["gpu"]
+
 [build-dependencies]
 # Builds the GPU kernels, with the `gpu` feature. See `build.rs`.
 atomecs-build = { version = "0.1.0", path = "kernels/build" }
