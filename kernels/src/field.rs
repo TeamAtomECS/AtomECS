@@ -222,25 +222,21 @@ cpu! {
 
     /// All grids of type `T`, which a `#[per_atom]` function samples. See [crate::field].
     pub struct Field<'a, T: Grid> {
-        grids: &'a [&'a T],
+        /// Each grid's shape, made once rather than for every atom, and its values
+        grids: Vec<(GridShape, &'a [T::Value])>,
     }
-    impl<T: Grid> Clone for Field<'_, T> {
-        fn clone(&self) -> Self {
-            *self
-        }
-    }
-    impl<T: Grid> Copy for Field<'_, T> {}
     impl<'a, T: Grid> Field<'a, T> {
-        pub fn new(grids: &'a [&'a T]) -> Self {
-            Field { grids }
+        pub fn new(grids: &[&'a T]) -> Self {
+            Field {
+                grids: grids.iter().map(|g| (g.shape(), g.values())).collect(),
+            }
         }
         /// The sum of the values of every grid at `position`
         pub fn sample(&self, position: impl Into<Vector3>) -> T::Value {
             let position = position.into();
             let mut total = T::Value::zero();
-            for grid in self.grids {
-                let values = grid.values();
-                total = total.plus(grid.shape().sample(position, |i| values[i]));
+            for (shape, values) in &self.grids {
+                total = total.plus(shape.sample(position, |i| values[i]));
             }
             total
         }
