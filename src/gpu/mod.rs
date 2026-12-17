@@ -34,7 +34,8 @@
 //! if something may read it later: a function or CPU system later in the step, or the next step, unless a clear
 //! ([clear_values](crate::clear::clear_values)) that runs every step sets it first. So a component that is cleared
 //! each step, and that no CPU system reads after its clear, lives only while the GPU works on a step. [sync] does not
-//! read it back, and warns. To read one outside systems, ask for it with [GpuPlugin::read_on_cpu].
+//! read it back, and says so in the log at the `debug` level. To read one outside systems, ask for it with
+//! [GpuPlugin::read_on_cpu].
 //!
 //! # Seeing what happens
 //!
@@ -73,7 +74,7 @@ impl GpuPlugin {
     /// Keeps `T` up to date for reading outside systems, such as after [sync]. Systems that read `T` keep it anyway.
     ///
     /// Without this, a component that is cleared each step before it is used, and that no system reads on the CPU,
-    /// is not stored by the GPU: [sync] does not read it back, and warns.
+    /// is not stored by the GPU: [sync] does not read it back, and says so in the log at the `debug` level.
     pub fn read_on_cpu<T: Component>(mut self) -> Self {
         self.read_on_cpu.push(TypeId::of::<T>());
         self
@@ -189,8 +190,8 @@ pub struct Gpu {
     in_flight: VecDeque<wgpu::SubmissionIndex>,
     /// Components to keep for reading outside systems
     read_on_cpu: HashSet<TypeId>,
-    /// Values not stored that have been asked for, and warned about
-    warned: HashSet<Data>,
+    /// Values not stored that have been asked for, and logged
+    logged_not_kept: HashSet<Data>,
     /// The order in which the step uses each value, from the schedule. Its `Display` lists it.
     pub graph: GpuGraph,
     pub counts: Counts,
@@ -330,7 +331,7 @@ impl Gpu {
             earlier: Default::default(),
             in_flight: Default::default(),
             read_on_cpu: Default::default(),
-            warned: Default::default(),
+            logged_not_kept: Default::default(),
             graph: Default::default(),
             counts: Default::default(),
             log: vec![],
@@ -1050,7 +1051,7 @@ impl Gpu {
     }
 
     /// Copies to Bevy whatever the GPU has changed and the CPU is about to look at. `everything`: [sync] asks for
-    /// every component, so values the GPU does not keep are skipped with a warning rather than a panic.
+    /// every component, so values the GPU does not keep are skipped, and logged, rather than a panic.
     fn download(&mut self, w: &mut World, want: impl Fn(ComponentId) -> bool, everything: bool) {
         for (d, c) in &self.columns {
             if c.newer != Newer::Nowhere || !w.components().get_id(c.info.cpu).is_some_and(&want) {
@@ -1063,10 +1064,10 @@ impl Gpu {
                     c.info.name
                 );
             }
-            if self.warned.insert(*d) {
-                warn!(
-                    "{} is not kept by the GPU, {why}, so `sync` does not read it back. If you read it outside \
-                     systems, keep it with `GpuPlugin::read_on_cpu`.",
+            if self.logged_not_kept.insert(*d) {
+                debug!(
+                    "Automatic optimisation: {} is not kept by the GPU, {why}, so `sync` does not read it back. If \
+                     you read it outside systems, keep it with `GpuPlugin::read_on_cpu`.",
                     c.info.name
                 );
             }
