@@ -2,8 +2,8 @@
 //!
 //! If `benchmark.json` exists, runs the [BenchmarkConfiguration] in it and writes the [BenchmarkResult] to
 //! `benchmark_result.txt`. Otherwise runs a set of benchmarks, on the CPU and the GPU, with one thread and with all of
-//! them, for 10k atoms (5000 steps), 100k atoms (1000 steps) and 1M atoms (100 steps), and prints a table of the
-//! results.
+//! them, for 10k atoms (5000 steps), 100k atoms (1000 steps) and 1M atoms (100 steps), and prints a JSON list of
+//! [BenchmarkRun]s, which it also writes to `benchmark_results.json`.
 //!
 //! The GPU runs need the `gpu` feature: `cargo run --release --features gpu --example benchmark`.
 
@@ -53,10 +53,39 @@ impl Default for BenchmarkConfiguration {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct BenchmarkResult {
     /// The time taken by the timed steps, after warm-up, in s
     pub time: f64,
+    /// The mean time of a step, in ms
+    pub ms_per_step: f64,
+    /// The mean time of a step for each atom, in ns
+    pub ns_per_atom_step: f64,
+    /// What the GPU backend spent its time on. `None` on the CPU.
+    pub gpu: Option<GpuStepTimings>,
+}
+
+/// What the GPU backend spent each step on, on average
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct GpuStepTimings {
+    /// The name of the GPU
+    pub adapter: String,
+    /// Whether the GPU has 64-bit integers, and so uses the faster kernels for random numbers
+    pub int64: bool,
+    /// Time sending work to the GPU in each step, including waits, in ms
+    pub ms_sending_per_step: f64,
+    /// Time the CPU waited for the GPU in each step, in ms
+    pub ms_waiting_per_step: f64,
+    /// Kernels run in each step
+    pub kernels_per_step: f64,
+}
+
+/// One benchmark run: what was run, and how long it took
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct BenchmarkRun {
+    pub configuration: BenchmarkConfiguration,
+    /// `None` if the run failed
+    pub result: Option<BenchmarkResult>,
 }
 
 const BEAM_NUMBER: usize = 6;
@@ -173,15 +202,54 @@ pub fn benchmark(config: BenchmarkConfiguration) -> BenchmarkResult {
     }
     wait_for_gpu(&mut app, gpu_accelerated);
 
+    let counts_before = gpu_counts(&app);
     let loop_start = Instant::now();
     for _ in 0..config.n_steps {
         app.update();
     }
     wait_for_gpu(&mut app, gpu_accelerated);
+    let time = loop_start.elapsed().as_secs_f64();
 
+    let n_steps = config.n_steps as f64;
     BenchmarkResult {
-        time: loop_start.elapsed().as_secs_f64(),
+        time,
+        ms_per_step: time / n_steps * 1e3,
+        ns_per_atom_step: time / n_steps / config.n_atoms.max(1) as f64 * 1e9,
+        gpu: gpu_step_timings(&app, counts_before, n_steps),
     }
+}
+
+#[cfg(feature = "gpu")]
+type GpuCounts = Option<atomecs::gpu::Counts>;
+#[cfg(not(feature = "gpu"))]
+type GpuCounts = ();
+
+/// What the GPU backend has done so far, if it runs the simulation
+#[cfg(feature = "gpu")]
+fn gpu_counts(app: &App) -> GpuCounts {
+    app.world()
+        .get_resource::<atomecs::gpu::Gpu>()
+        .map(|gpu| gpu.counts.clone())
+}
+#[cfg(not(feature = "gpu"))]
+fn gpu_counts(_app: &App) -> GpuCounts {}
+
+/// What the GPU backend did in each of the `n_steps` steps since `before`
+#[cfg(feature = "gpu")]
+fn gpu_step_timings(app: &App, before: GpuCounts, n_steps: f64) -> Option<GpuStepTimings> {
+    let gpu = app.world().get_resource::<atomecs::gpu::Gpu>()?;
+    let (before, after) = (before?, &gpu.counts);
+    Some(GpuStepTimings {
+        adapter: gpu.name.clone(),
+        int64: gpu.int64,
+        ms_sending_per_step: (after.flushing - before.flushing).as_secs_f64() / n_steps * 1e3,
+        ms_waiting_per_step: (after.waited - before.waited).as_secs_f64() / n_steps * 1e3,
+        kernels_per_step: (after.dispatched - before.dispatched) as f64 / n_steps,
+    })
+}
+#[cfg(not(feature = "gpu"))]
+fn gpu_step_timings(_app: &App, _before: GpuCounts, _n_steps: f64) -> Option<GpuStepTimings> {
+    None
 }
 
 /// Waits for the GPU to finish the steps given to it, so that they are timed.
@@ -225,53 +293,49 @@ fn main() {
     }
 }
 
-/// Runs the benchmarks for each number of atoms, number of threads and backend, and prints a table of the results.
+/// Runs the benchmarks for each number of atoms, number of threads and backend, and prints the results as a JSON
+/// list, which it also writes to `benchmark_results.json`.
 fn benchmark_table() {
     let max_threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let header = [
-        "| Backend | Threads |     Atoms | Steps |  ms per step | ns per atom-step |",
-        "|---------|---------|-----------|-------|--------------|------------------|",
-    ];
-    println!("Each benchmark runs as many steps of warm-up as it times.\n");
-    println!("{}\n{}", header[0], header[1]);
-    let mut rows = vec![];
+    println!("Each benchmark runs as many steps of warm-up as it times.");
+    if cfg!(not(feature = "gpu")) {
+        println!("Skipping the GPU, which needs `--features gpu`.");
+    }
+    let mut runs = vec![];
     // Fewer steps for more atoms, so that the largest runs finish in minutes.
     for (n_atoms, n_steps) in [(10_000, 5000), (100_000, 1000), (1_000_000, 100)] {
         for n_threads in [1, max_threads] {
             for gpu_accelerated in [false, true] {
-                let backend = if gpu_accelerated { "GPU" } else { "CPU" };
-                let row = if gpu_accelerated && cfg!(not(feature = "gpu")) {
-                    format!("| {backend:<7} | {n_threads:>7} | {n_atoms:>9} | {n_steps:>5} | skipped: needs `--features gpu` |")
-                } else {
-                    match benchmark_in_new_process(BenchmarkConfiguration {
-                        n_threads,
-                        n_atoms,
-                        n_steps,
-                        gpu_accelerated: Some(gpu_accelerated),
-                    }) {
-                        Some(result) => {
-                            let per_step = result.time / n_steps as f64;
-                            format!(
-                                "| {backend:<7} | {n_threads:>7} | {n_atoms:>9} | {n_steps:>5} | {:>12.3} | {:>16.1} |",
-                                per_step * 1e3,
-                                per_step / n_atoms as f64 * 1e9,
-                            )
-                        }
-                        None => format!(
-                            "| {backend:<7} | {n_threads:>7} | {n_atoms:>9} | {n_steps:>5} | failed: see above |"
-                        ),
-                    }
+                if gpu_accelerated && cfg!(not(feature = "gpu")) {
+                    continue;
+                }
+                let configuration = BenchmarkConfiguration {
+                    n_threads,
+                    n_atoms,
+                    n_steps,
+                    gpu_accelerated: Some(gpu_accelerated),
                 };
-                println!("{row}");
-                rows.push(row);
+                let result = benchmark_in_new_process(configuration.clone());
+                println!(
+                    "{} with {n_threads} thread{}, {n_atoms} atoms: {}",
+                    if gpu_accelerated { "GPU" } else { "CPU" },
+                    if n_threads == 1 { "" } else { "s" },
+                    result.as_ref().map_or("failed".to_string(), |r| format!(
+                        "{:.3} ms per step",
+                        r.ms_per_step
+                    ))
+                );
+                runs.push(BenchmarkRun {
+                    configuration,
+                    result,
+                });
             }
         }
     }
-    // Again, together, as Bevy's logs may come between the rows above.
-    println!("\n{}\n{}", header[0], header[1]);
-    for row in rows {
-        println!("{row}");
-    }
+    let json = serde_json::to_string_pretty(&runs).unwrap();
+    println!("{json}");
+    std::fs::write("benchmark_results.json", json)
+        .expect("Could not write benchmark_results.json.");
 }
 
 /// Runs [benchmark] in a new process of this program. Bevy makes its pool of threads once in each process, so a
