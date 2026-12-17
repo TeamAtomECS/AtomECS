@@ -25,6 +25,7 @@ pub mod common {
     use atomecs::laser_cooling::*;
     use atomecs::magnetic::analytic::*;
     use atomecs::magnetic::force::*;
+    use atomecs::magnetic::grid::*;
     use atomecs::magnetic::quadrupole::*;
     use atomecs::magnetic::uniform::*;
     use atomecs::magnetic::*;
@@ -37,6 +38,7 @@ pub mod common {
     atomecs::calculate_magnetic_field_magnitude_kernel!();
     atomecs::calculate_magnetic_field_magnitude_gradient_kernel!();
     atomecs::apply_magnetic_forces_kernel!();
+    atomecs::sample_magnetic_grids_kernel!();
     atomecs::apply_dipole_force_system_kernel!();
     atomecs::calculate_doppler_shift_kernel!();
     // Their type parameter only chooses lasers, which the CPU does.

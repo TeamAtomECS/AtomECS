@@ -391,6 +391,7 @@ impl Library {
                     Key::Linked(_) => 'l',
                     Key::Other(_) => 'o',
                     Key::Resource(_) => 'r',
+                    Key::Field(_) => 'f',
                     Key::Random => 'x',
                 },
                 vars[d].0
@@ -400,7 +401,8 @@ impl Library {
         for (d, (_, h)) in &vars {
             let g = &mut m.global_variables[*h];
             g.name = Some(name(d));
-            if matches!(d.0, Key::Resource(_)) {
+            // Kernels read resources and fields straight from their buffers.
+            if matches!(d.0, Key::Resource(_) | Key::Field(_)) {
                 g.binding = Some(ResourceBinding {
                     group: 0,
                     binding: bufs.len() as u32,

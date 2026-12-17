@@ -305,6 +305,8 @@ enum Role {
     Linked,
     Resource,
     Random,
+    /// All grids of one type, as `&Field<T>`
+    Field,
 }
 
 struct Arg {
@@ -395,6 +397,26 @@ fn argument(arg: &mut FnArg) -> Result<Arg> {
         });
     }
 
+    let field = match &*arg.ty {
+        Type::Reference(r) if r.mutability.is_none() => inside(&r.elem, "Field").cloned(),
+        _ => None,
+    };
+    if let Some(ty) = field {
+        if role != Role::Atom {
+            return Err(Error::new(
+                arg.ty.span(),
+                "a field belongs to neither the atom nor the other entity",
+            ));
+        }
+        return Ok(Arg {
+            role: Role::Field,
+            name,
+            ty,
+            write: false,
+            optional: false,
+        });
+    }
+
     if let Some(ty) = inside(&arg.ty, "Option").cloned() {
         if role != Role::Other {
             return Err(Error::new(
@@ -420,7 +442,7 @@ fn argument(arg: &mut FnArg) -> Result<Arg> {
     let Type::Reference(reference) = &*arg.ty else {
         return Err(Error::new(
             arg.ty.span(),
-            "expected `&Component`, `&mut Component`, `Res<Resource>` or `&mut Random`",
+            "expected `&Component`, `&mut Component`, `Res<Resource>`, `&Field<Grid>` or `&mut Random`",
         ));
     };
     let (ty, write) = ((*reference.elem).clone(), reference.mutability.is_some());
@@ -577,6 +599,21 @@ fn system(attributes: Tokens, mut item: ItemFn) -> Result<Tokens> {
         let (name, ty) = (&a.name, &a.ty);
         quote!(#name: #lib::Res<#ty>,)
     });
+    let grids = |a: &Arg| hidden(&format!("{}_grids", a.name));
+    let version = |a: &Arg| hidden(&format!("{}_version", a.name));
+    let field_params = with(Role::Field).map(|a| {
+        let (name, ty) = (&a.name, &a.ty);
+        quote!(#name: #lib::Query<(#lib::Entity, #lib::Ref<'static, #ty>), #lib::Without<#lib::Atom>>,)
+    });
+    // The grids of each field, gathered once rather than for every atom
+    let fields = with(Role::Field).map(|a| {
+        let (name, ty, grids, version) = (&a.name, &a.ty, grids(a), version(a));
+        quote! {
+            let #grids: ::std::vec::Vec<&#ty> = #name.iter().map(|(_, g)| g.into_inner()).collect();
+            let #version = #lib::field_version(#name.iter().map(|(e, g)| (e, g.last_changed())));
+            let #name = #lib::Field::new(&#grids);
+        }
+    });
 
     // ---- Body ----
     let call = args.iter().map(|a| {
@@ -584,6 +621,7 @@ fn system(attributes: Tokens, mut item: ItemFn) -> Result<Tokens> {
         match (a.role, a.write) {
             (Role::Atom, true) => quote!(&mut *#name),
             (Role::Atom | Role::Other, _) => quote!(#name),
+            (Role::Field, _) => quote!(&#name),
             (Role::Resource, _) => quote!(&*#name),
             (Role::Linked, true) => quote!(&mut #name.contents[#index]),
             (Role::Linked, false) => quote!(&#name.contents[#index]),
@@ -651,6 +689,10 @@ fn system(attributes: Tokens, mut item: ItemFn) -> Result<Tokens> {
             Role::Atom => quote!(#lib::Arg::atom::<#ty>(#write)),
             Role::Linked => quote!(#lib::Arg::linked::<#ty, N>(#write)),
             Role::Resource => quote!(#lib::Arg::resource::<#ty>(&*#name)),
+            Role::Field => {
+                let (grids, version) = (grids(a), version(a));
+                quote!(#lib::Arg::field::<#ty>(#gpu, #version, &#grids))
+            }
             Role::Random => quote!(#lib::Arg::random(#source.seed(), #source.step(), #source.rounds())),
             Role::Other => {
                 let at = position(a);
@@ -719,7 +761,10 @@ fn system(attributes: Tokens, mut item: ItemFn) -> Result<Tokens> {
     };
     let gpu_bounds = args.iter().filter(|a| a.role != Role::Random).map(|a| {
         let ty = &a.ty;
-        quote!(#ty: #lib::GpuData,)
+        match a.role {
+            Role::Field => quote!(#ty: #lib::Grid,),
+            _ => quote!(#ty: #lib::GpuData,),
+        }
     });
     // So that an argument's type can be a type parameter, as in `clear_values<T>(value: &mut T)`. The GPU backend
     // needs every component of an atom to be mutable, to copy values back.
@@ -744,6 +789,7 @@ fn system(attributes: Tokens, mut item: ItemFn) -> Result<Tokens> {
             mut #atoms: #lib::Query<(#(#items,)*), (#lib::With<#lib::Atom>, #filter)>,
             #others_param
             #(#resources)*
+            #(#field_params)*
             #source_param
             #gpu_param
             #clear_param
@@ -763,6 +809,7 @@ fn system(attributes: Tokens, mut item: ItemFn) -> Result<Tokens> {
             #item
 
             #gather
+            #(#fields)*
             #stream_of
             #record
             #atoms
@@ -850,6 +897,15 @@ fn kernel(
         let (n, ty) = (&a.name, &a.ty);
         let binding = LitInt::new(&i.to_string(), Span::call_site());
         let value = format_ident!("__value_{n}");
+        // A field is one buffer, holding every grid.
+        if a.role == Role::Field {
+            inputs.push(quote! {
+                #[spirv(storage_buffer, descriptor_set = 0, binding = #binding)] #n: &#lib::spirv_std::RuntimeArray<u32>
+            });
+            load.push(quote!(let #value = #lib::Field::<#ty>::new(#n);));
+            pass.push(quote!(&#value));
+            continue;
+        }
         let stored = match a.optional {
             true => quote!(::core::option::Option<#ty>),
             false => quote!(#ty),
