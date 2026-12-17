@@ -16,6 +16,8 @@ impl Plugin for MagneticGridPlugin {
         app.add_systems(
             Update,
             sample_magnetic_grids
+                // Otherwise it would visit every atom to add nothing.
+                .run_if(any_with_component::<PrecalculatedMagneticFieldGrid>)
                 .in_set(MagneticSystemsSet::SampleFields)
                 .in_set(MagneticSystemsSet::Set)
                 // After the analytic fields, so that rounding is reproducible.
