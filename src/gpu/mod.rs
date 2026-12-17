@@ -40,8 +40,8 @@
 //! # Removing atoms
 //!
 //! Kernels leave out an atom as soon as one raises its [RemovalRequested] flag. Its entity is despawned at the next
-//! sync, so that no CPU system that looks at atoms sees it, and at the end of every
-//! [GpuSyncConfiguration::gpu_atom_removal_every] steps (10 by default), so that new atoms can take its entity. A CPU
+//! sync, so that no CPU system that looks at atoms sees it, and every few steps, as
+//! [GpuSyncConfiguration::gpu_atom_removal] says (every 10 by default), so that new atoms can take its entity. A CPU
 //! system that looks at atoms waits for the GPU, so give one that only acts in some steps a run condition that says
 //! so: its sync then only runs in those steps.
 //!
@@ -202,7 +202,7 @@ pub struct Gpu {
     read_on_cpu: HashSet<TypeId>,
     /// Values not stored that have been asked for, and logged
     logged_not_kept: HashSet<Data>,
-    /// Steps since removed atoms were last despawned for [GpuSyncConfiguration::gpu_atom_removal_every]
+    /// Steps since removed atoms were last despawned for [GpuSyncConfiguration::gpu_atom_removal]
     steps_since_atom_removal: u32,
     /// The order in which the step uses each value, from the schedule. Its `Display` lists it.
     pub graph: GpuGraph,
@@ -271,19 +271,28 @@ const LIST_RAISED: &str = "
 /// Most steps that the CPU may run ahead of the GPU
 const AHEAD: usize = 24;
 
-/// When the GPU backend despawns atoms that kernels removed, besides before CPU systems that look at atoms. Each time,
-/// the CPU waits for the GPU.
-#[derive(Resource, Clone, Copy, Debug)]
+/// When the GPU backend despawns atoms that kernels removed, besides before CPU systems that look at atoms and at
+/// [sync]. Each time, the CPU waits for the GPU.
+#[derive(Resource, Clone, Copy, Debug, Default)]
 pub struct GpuSyncConfiguration {
-    /// Removed atoms are despawned every this many steps, so that new atoms can take their entities, and so their
-    /// slots on the GPU. 0: only before CPU systems that look at atoms, and at [sync]. Default 10.
-    pub gpu_atom_removal_every: u32,
+    /// How often removed atoms are despawned, so that new atoms can take their entities, and so their slots on the
+    /// GPU
+    pub gpu_atom_removal: AtomRemovalSyncFrequency,
 }
-impl Default for GpuSyncConfiguration {
+
+/// How often the GPU backend despawns atoms that kernels removed, besides before CPU systems that look at atoms and
+/// at [sync]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtomRemovalSyncFrequency {
+    /// Only before CPU systems that look at atoms, and at [sync]. If neither happens while atoms are made, the entities
+    /// of removed atoms are never reused, and the GPU's buffers grow.
+    Disabled,
+    /// At the end of every this many steps. Must be at least 1.
+    EveryNSteps(u32),
+}
+impl Default for AtomRemovalSyncFrequency {
     fn default() -> Self {
-        GpuSyncConfiguration {
-            gpu_atom_removal_every: 10,
-        }
+        AtomRemovalSyncFrequency::EveryNSteps(10)
     }
 }
 
@@ -1118,18 +1127,27 @@ impl Gpu {
         self.columns.get_mut(&removal_requested()).unwrap().newer = Newer::Neither;
     }
 
-    /// At the end of each step: despawns removed atoms every [GpuSyncConfiguration::gpu_atom_removal_every] steps.
+    /// At the end of each step: despawns removed atoms as [GpuSyncConfiguration::gpu_atom_removal] says.
     fn end_step(&mut self, w: &mut World) {
         self.flush(w, KernelEnd::EndOfStep);
-        let every = w
+        let frequency = w
             .get_resource::<GpuSyncConfiguration>()
             .copied()
             .unwrap_or_default()
-            .gpu_atom_removal_every;
-        self.steps_since_atom_removal += 1;
-        if every > 0 && self.steps_since_atom_removal >= every {
-            self.steps_since_atom_removal = 0;
-            self.despawn_removed(w);
+            .gpu_atom_removal;
+        match frequency {
+            AtomRemovalSyncFrequency::Disabled => {}
+            AtomRemovalSyncFrequency::EveryNSteps(0) => panic!(
+                "AtomRemovalSyncFrequency::EveryNSteps(0): use EveryNSteps(1) to despawn removed atoms in every step, or \
+                 Disabled"
+            ),
+            AtomRemovalSyncFrequency::EveryNSteps(steps) => {
+                self.steps_since_atom_removal += 1;
+                if self.steps_since_atom_removal >= steps {
+                    self.steps_since_atom_removal = 0;
+                    self.despawn_removed(w);
+                }
+            }
         }
     }
 
