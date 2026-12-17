@@ -1,4 +1,5 @@
-//! Runs every kind of force on both backends, without random numbers, and checks that atoms end up in the same place.
+//! Runs every kind of force on both backends and checks that atoms end up in the same place: without random numbers,
+//! and with photon noise, from the same seed, as both backends draw the same random numbers.
 //!
 //! Needs a GPU, or a software one: `ATOMECS_GPU=llvmpipe cargo test --features gpu --test gpu`.
 use atomecs::atom::*;
@@ -19,8 +20,9 @@ use nalgebra::{Unit, Vector3 as V};
 const N: usize = 9;
 const STEPS: usize = 300;
 
-/// Final positions and velocities, by atom number
-fn run(gpu: bool) -> Vec<(V<f64>, V<f64>)> {
+/// Final positions and velocities, by atom number. `photon_noise`: whether atoms scatter a random number of photons
+/// from each laser, and emit them in random directions.
+fn run(gpu: bool, photon_noise: bool) -> Vec<(V<f64>, V<f64>)> {
     let mut b = SimulationBuilder::default();
     b.add_plugins(LaserPlugin::<N>);
     b.add_plugins(LaserCoolingPlugin::<Rubidium87_780D2, N>::default());
@@ -31,8 +33,14 @@ fn run(gpu: bool) -> Vec<(V<f64>, V<f64>)> {
         app.add_plugins(atomecs::gpu::GpuPlugin::default());
     }
     app.insert_resource(Timestep { delta: 1e-6 });
-    app.insert_resource(ScatteringFluctuationsOption::Off);
-    app.insert_resource(EmissionForceOption::Off);
+    app.insert_resource(atomecs::random::RandomSeed(1));
+    if photon_noise {
+        app.insert_resource(ScatteringFluctuationsOption::On);
+        app.insert_resource(EmissionForceOption::default());
+    } else {
+        app.insert_resource(ScatteringFluctuationsOption::Off);
+        app.insert_resource(EmissionForceOption::Off);
+    }
     app.insert_resource(GravityConfiguration {
         apply_gravity: true,
     });
@@ -154,19 +162,41 @@ fn run(gpu: bool) -> Vec<(V<f64>, V<f64>)> {
     v.into_iter().map(|(_, p, v)| (p, v)).collect()
 }
 
+/// The largest difference in position and in velocity between two runs, of any atom along any axis
+fn largest_difference(a: &[(V<f64>, V<f64>)], b: &[(V<f64>, V<f64>)]) -> (f64, f64) {
+    assert_eq!(a.len(), b.len());
+    let mut largest = (0.0f64, 0.0f64);
+    for ((p, v), (q, u)) in a.iter().zip(b) {
+        largest.0 = largest.0.max((p - q).amax());
+        largest.1 = largest.1.max((v - u).amax());
+    }
+    largest
+}
+
 #[test]
 fn gpu_matches_cpu() {
-    let (cpu, gpu) = (run(false), run(true));
-    assert_eq!(cpu.len(), gpu.len());
-    let mut worst = (0.0f64, 0.0f64);
-    for ((p, v), (q, u)) in cpu.iter().zip(&gpu) {
-        worst.0 = worst.0.max((p - q).amax());
-        worst.1 = worst.1.max((v - u).amax());
-    }
-    println!("largest difference: {:e} m, {:e} m/s", worst.0, worst.1);
+    let (position, velocity) = largest_difference(&run(false, false), &run(true, false));
+    println!("largest difference: {position:e} m, {velocity:e} m/s");
     // Atoms move by up to a few mm, at up to about 10 m/s. f32 keeps about 7 digits.
-    assert!(worst.0 < 1e-8, "positions differ by {:e} m", worst.0);
-    assert!(worst.1 < 1e-5, "velocities differ by {:e} m/s", worst.1);
+    assert!(position < 1e-8, "positions differ by {position:e} m");
+    assert!(velocity < 1e-5, "velocities differ by {velocity:e} m/s");
+}
+
+/// Both backends draw the same random numbers from the same seed, so photon noise must not part their atoms.
+#[test]
+fn gpu_matches_cpu_with_photon_noise() {
+    let cpu = run(false, true);
+    let (position, velocity) = largest_difference(&cpu, &run(true, true));
+    println!("largest difference with photon noise: {position:e} m, {velocity:e} m/s");
+    assert!(position < 1e-8, "positions differ by {position:e} m");
+    // Each photon kicks an atom by about 6 mm/s, so an atom given a different number of photons, or kicked a different
+    // way, fails. Rounding grows more than without noise: up to 2e-5 m/s on an Intel Iris Plus.
+    assert!(velocity < 1e-4, "velocities differ by {velocity:e} m/s");
+    let (_, noise) = largest_difference(&cpu, &run(false, false));
+    assert!(
+        noise > 0.01,
+        "photon noise changed velocities by only {noise:e} m/s"
+    );
 }
 
 /// Positions of the atoms that a CPU system sees at the start of each step, by atom number

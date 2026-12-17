@@ -22,13 +22,16 @@ impl OtherIndex for LaserIndex {
     }
 }
 
-/// Assigns a unique [LaserIndex] to each laser.
+/// Assigns a unique [LaserIndex] to each laser, in the order of their entities.
+///
+/// Not in the order the query visits them: [LaserIndex] is stored as a sparse set, which keeps the order its components
+/// were inserted, and they are inserted by commands from several systems, which may run in any order. Each laser has
+/// its own random numbers, chosen by its index, so this keeps runs with the same seed the same, on either backend.
 ///
 /// Panics if there are more than `N` lasers.
-pub fn index_lasers<const N: usize>(mut query: Query<&mut LaserIndex>) {
-    let mut iter = 0;
+pub fn index_lasers<const N: usize>(mut query: Query<(Entity, &mut LaserIndex)>) {
     let mut need_to_assign_indices = false;
-    for index in query.iter() {
+    for (_, index) in query.iter() {
         if !index.initiated {
             need_to_assign_indices = true;
         }
@@ -41,10 +44,11 @@ pub fn index_lasers<const N: usize>(mut query: Query<&mut LaserIndex>) {
         );
     }
     if need_to_assign_indices {
-        for mut index in query.iter_mut() {
-            index.index = iter;
+        let mut lasers: Vec<_> = query.iter_mut().collect();
+        lasers.sort_by_key(|(entity, _)| *entity);
+        for (laser_index, (_, mut index)) in lasers.into_iter().enumerate() {
+            index.index = laser_index;
             index.initiated = true;
-            iter += 1;
         }
     }
 }
