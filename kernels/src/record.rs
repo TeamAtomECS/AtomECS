@@ -12,7 +12,9 @@ use bevy::ecs::query::{ArchetypeFilter, QueryFilter};
 use bevy::ecs::world::DeferredWorld;
 use bevy::prelude::*;
 use std::any::TypeId;
+use std::collections::HashMap;
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::sync::Mutex;
 
 /// What a filter asks of an atom.
@@ -159,6 +161,8 @@ pub enum Key {
     Linked(TypeId),
     Other(TypeId),
     Resource(TypeId),
+    /// All grids of one type, for a [Field](crate::field::Field)
+    Field(TypeId),
     Random,
 }
 
@@ -348,6 +352,23 @@ impl Arg {
             column: None,
         }
     }
+    /// All grids of type `T`. The argument holds only the [version](crate::field::version) of the field; its bytes
+    /// are kept in the queue, and only made again when the version changes.
+    pub fn field<T: crate::field::Grid>(queue: &GpuQueue, version: u64, grids: &[&T]) -> Arg {
+        let mut fields = queue.fields.lock().unwrap();
+        let kept = fields.entry(TypeId::of::<T>()).or_default();
+        if kept.0 != version || kept.1.is_empty() {
+            *kept = (version, Arc::new(crate::field::gpu_bytes(grids)));
+        }
+        Arg {
+            key: Key::Field(TypeId::of::<T>()),
+            name: std::any::type_name::<T>(),
+            write: false,
+            size: 8,
+            value: version.to_le_bytes().to_vec(),
+            column: None,
+        }
+    }
     pub fn resource<T: GpuData>(value: &T) -> Arg {
         Arg {
             key: Key::Resource(TypeId::of::<T>()),
@@ -440,6 +461,9 @@ pub struct GpuQueue {
     /// GPU backend applies an [Op::Spawn], it finds all the components that the atom has then, and an [Op::Despawn]
     /// removes them all.
     pub spawned_or_despawned: EntityHashSet,
+    /// The [version](crate::field::version) and bytes of each [Field](crate::field::Field), by the type of its grids,
+    /// as last recorded
+    pub fields: Mutex<HashMap<TypeId, (u64, Arc<Vec<u8>>)>>,
 }
 impl GpuQueue {
     pub fn record(&self, stage: Stage) {

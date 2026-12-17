@@ -12,6 +12,7 @@ cpu! {
 
 pub mod analytic;
 pub mod force;
+pub mod grid;
 pub mod quadrupole;
 pub mod uniform;
 

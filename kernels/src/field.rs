@@ -1,0 +1,349 @@
+//! Fields: values given on grids over space, which `#[per_atom]` functions sample at each atom's position.
+//!
+//! A grid is a component of an entity that is not an atom, such as
+//! [PrecalculatedMagneticFieldGrid](crate::magnetic::grid::PrecalculatedMagneticFieldGrid), that implements [Grid]. A
+//! `#[per_atom]` function takes all grids of one type as an argument `grids: &Field<MyGrid>`, and calls
+//! [Field::sample]. A function may take several fields, of different types.
+//!
+//! ```ignore
+//! #[per_atom]
+//! fn sample_magnetic_grids(
+//!     grids: &Field<PrecalculatedMagneticFieldGrid>,
+//!     position: &Position,
+//!     sampler: &mut MagneticFieldSampler,
+//! ) {
+//!     sampler.field += grids.sample(position.pos);
+//! }
+//! ```
+//!
+//! Each grid has its own [Interpolation] and [Padding]. Fields add up the values of all their grids, as magnetic
+//! fields do.
+//!
+//! Both backends run the same code to sample a grid, [GridShape::sample]. On the GPU, the grids of a type are kept in
+//! one buffer, in `f32` and the units of kernels, and only sent again when a grid is added, changed or removed.
+#[allow(unused_imports)]
+use crate::real::*;
+use crate::real::{Real, Vector3};
+
+cpu! {
+    use serde::{Deserialize, Serialize};
+}
+
+/// How a grid gives values between the centres of its cells
+#[cfg_attr(not(target_arch = "spirv"), derive(Serialize, Deserialize, Debug))]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum Interpolation {
+    /// The value of the cell that holds the position
+    #[default]
+    None,
+    /// Blends the values of the 8 cells whose centres are nearest, each in proportion to how near it is
+    Trilinear,
+}
+
+/// What a grid gives outside itself
+#[cfg_attr(not(target_arch = "spirv"), derive(Serialize, Deserialize, Debug))]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum Padding {
+    /// The value at the nearest edge of the grid. Suits fields that do not end at the grid, such as those of coils.
+    #[default]
+    ClampToEdge,
+    /// Zero
+    Zero,
+}
+
+/// Where a grid is, and how it is sampled. Each value belongs to the centre of a cell.
+#[derive(Clone, Copy)]
+pub struct GridShape {
+    /// The corner of the grid with the lowest coordinates
+    pub corner: Vector3,
+    /// The size of the grid along x, y and z
+    pub size: Vector3,
+    /// The number of cells along x, y and z
+    pub cells: [u32; 3],
+    pub interpolation: Interpolation,
+    pub padding: Padding,
+}
+
+/// A value that grids can hold: one that can be blended with others.
+pub trait FieldValue: Copy {
+    fn zero() -> Self;
+    fn plus(self, other: Self) -> Self;
+    fn times(self, factor: Real) -> Self;
+    /// Writes the value into a buffer for kernels. `unit` is the size of its SI unit in kernel units.
+    #[cfg(not(target_arch = "spirv"))]
+    fn put(&self, unit: f64, out: &mut Vec<u8>);
+    /// The number of 32-bit words that [FieldValue::read] reads
+    #[cfg(target_arch = "spirv")]
+    const WORDS: usize;
+    /// Reads the value from a buffer, at word `at`. `word` gives the word at an index.
+    #[cfg(target_arch = "spirv")]
+    fn read(word: impl Fn(usize) -> u32, at: usize) -> Self;
+}
+
+impl FieldValue for Vector3 {
+    #[inline(always)]
+    fn zero() -> Self {
+        Vector3::zeros()
+    }
+    #[inline(always)]
+    fn plus(self, other: Self) -> Self {
+        self + other
+    }
+    #[inline(always)]
+    fn times(self, factor: Real) -> Self {
+        self * factor
+    }
+    #[cfg(not(target_arch = "spirv"))]
+    fn put(&self, unit: f64, out: &mut Vec<u8>) {
+        crate::gpu_data::Leaf::put(self, unit, None, out)
+    }
+    #[cfg(target_arch = "spirv")]
+    const WORDS: usize = 3;
+    #[cfg(target_arch = "spirv")]
+    #[inline(always)]
+    fn read(word: impl Fn(usize) -> u32, at: usize) -> Self {
+        Vector3::new(
+            f32::from_bits(word(at)),
+            f32::from_bits(word(at + 1)),
+            f32::from_bits(word(at + 2)),
+        )
+    }
+}
+
+/// The position along one axis, in cells from the lowest corner, kept within a cell of the grid so that it can be
+/// turned into an integer.
+#[inline(always)]
+fn in_cells(position: Real, corner: Real, size: Real, cells: u32) -> Real {
+    let u = (position - corner) / size * cells as Real;
+    u.max(-1.0).min(cells as Real + 1.0)
+}
+
+/// The cell at `u` cells from the lowest corner, or the nearest one inside the grid.
+#[inline(always)]
+fn nearest_cell(u: Real, cells: u32) -> u32 {
+    let below = u.floor();
+    if below < 0.0 {
+        0
+    } else if below as u32 >= cells {
+        cells - 1
+    } else {
+        below as u32
+    }
+}
+
+/// The two cells whose centres are either side of `u`, and the weight of the upper one
+#[inline(always)]
+fn cells_either_side(u: Real, cells: u32) -> (u32, u32, Real) {
+    let from_first_centre = u - 0.5;
+    let below = from_first_centre.floor();
+    let weight = from_first_centre - below;
+    (
+        nearest_cell(below + 0.5, cells),
+        nearest_cell(below + 1.5, cells),
+        weight,
+    )
+}
+
+impl GridShape {
+    /// Where the value of a cell is kept: cells are ordered by x, then y, then z, so that z varies fastest.
+    #[inline(always)]
+    pub fn index(&self, x: u32, y: u32, z: u32) -> usize {
+        ((x * self.cells[1] + y) * self.cells[2] + z) as usize
+    }
+
+    /// The value at `position`. `value` gives the value of the cell at an [index](GridShape::index).
+    #[inline(always)]
+    pub fn sample<V: FieldValue>(&self, position: Vector3, value: impl Fn(usize) -> V) -> V {
+        let u = [
+            in_cells(position.x, self.corner.x, self.size.x, self.cells[0]),
+            in_cells(position.y, self.corner.y, self.size.y, self.cells[1]),
+            in_cells(position.z, self.corner.z, self.size.z, self.cells[2]),
+        ];
+        let outside = |u: Real, cells: u32| u < 0.0 || u > cells as Real;
+        if self.padding == Padding::Zero
+            && (outside(u[0], self.cells[0])
+                || outside(u[1], self.cells[1])
+                || outside(u[2], self.cells[2]))
+        {
+            return V::zero();
+        }
+        match self.interpolation {
+            Interpolation::None => value(self.index(
+                nearest_cell(u[0], self.cells[0]),
+                nearest_cell(u[1], self.cells[1]),
+                nearest_cell(u[2], self.cells[2]),
+            )),
+            Interpolation::Trilinear => {
+                let (x0, x1, wx) = cells_either_side(u[0], self.cells[0]);
+                let (y0, y1, wy) = cells_either_side(u[1], self.cells[1]);
+                let (z0, z1, wz) = cells_either_side(u[2], self.cells[2]);
+                let mut total = V::zero();
+                let mut corner = 0u32;
+                while corner < 8 {
+                    let (x, fx) = if corner & 1 == 0 {
+                        (x0, 1.0 - wx)
+                    } else {
+                        (x1, wx)
+                    };
+                    let (y, fy) = if corner & 2 == 0 {
+                        (y0, 1.0 - wy)
+                    } else {
+                        (y1, wy)
+                    };
+                    let (z, fz) = if corner & 4 == 0 {
+                        (z0, 1.0 - wz)
+                    } else {
+                        (z1, wz)
+                    };
+                    total = total.plus(value(self.index(x, y, z)).times(fx * fy * fz));
+                    corner += 1;
+                }
+                total
+            }
+        }
+    }
+}
+
+/// Words in the header of each grid in the buffer of a field: corner (3), size (3), cells (3), interpolation, padding,
+/// and the word at which its values start.
+const HEADER_WORDS: usize = 12;
+
+cpu! {
+    /// A component that gives values on a grid, for a [Field].
+    pub trait Grid: bevy::prelude::Component {
+        type Value: FieldValue;
+        /// The SI unit of the values, in the units of kernels: one of [crate::real::gpu_unit]
+        const UNIT: f64;
+        /// Where the grid is and how it is sampled, in SI units
+        fn shape(&self) -> GridShape;
+        /// The value of each cell, at its [index](GridShape::index)
+        fn values(&self) -> &[Self::Value];
+    }
+
+    /// All grids of type `T`, which a `#[per_atom]` function samples. See [crate::field].
+    pub struct Field<'a, T: Grid> {
+        grids: &'a [&'a T],
+    }
+    impl<T: Grid> Clone for Field<'_, T> {
+        fn clone(&self) -> Self {
+            *self
+        }
+    }
+    impl<T: Grid> Copy for Field<'_, T> {}
+    impl<'a, T: Grid> Field<'a, T> {
+        pub fn new(grids: &'a [&'a T]) -> Self {
+            Field { grids }
+        }
+        /// The sum of the values of every grid at `position`
+        pub fn sample(&self, position: impl Into<Vector3>) -> T::Value {
+            let position = position.into();
+            let mut total = T::Value::zero();
+            for grid in self.grids {
+                let values = grid.values();
+                total = total.plus(grid.shape().sample(position, |i| values[i]));
+            }
+            total
+        }
+    }
+
+    /// The buffer of a field for kernels: the number of grids, a header for each, then their values, in the units of
+    /// kernels.
+    pub fn gpu_bytes<T: Grid>(grids: &[&T]) -> Vec<u8> {
+        use crate::real::gpu_unit::METRE;
+        let mut values = vec![];
+        let mut headers = vec![];
+        let mut start = 1 + grids.len() * HEADER_WORDS;
+        headers.extend((grids.len() as u32).to_le_bytes());
+        for grid in grids {
+            let shape = grid.shape();
+            let first = values.len();
+            for v in grid.values() {
+                v.put(T::UNIT, &mut values);
+            }
+            let corner = shape.corner * METRE;
+            let size = shape.size * METRE;
+            for x in corner.iter().chain(size.iter()) {
+                headers.extend((*x as f32).to_le_bytes());
+            }
+            for n in shape.cells {
+                headers.extend(n.to_le_bytes());
+            }
+            headers.extend((shape.interpolation as u32).to_le_bytes());
+            headers.extend((shape.padding as u32).to_le_bytes());
+            headers.extend((start as u32).to_le_bytes());
+            start += (values.len() - first) / 4;
+        }
+        headers.extend(values);
+        headers
+    }
+
+    /// A number that changes whenever any grid in a field is added, changed or removed
+    pub fn version(grids: impl Iterator<Item = (bevy::prelude::Entity, bevy::ecs::change_detection::Tick)>) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::hash::DefaultHasher::new();
+        for (entity, changed) in grids {
+            entity.to_bits().hash(&mut hasher);
+            changed.get().hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+}
+
+/// A component that gives values on a grid, for a [Field]. On the GPU, only the type of its values.
+#[cfg(target_arch = "spirv")]
+pub trait Grid {
+    type Value: FieldValue;
+}
+
+/// All grids of type `T`, which a `#[per_atom]` function samples: on the GPU, the buffer that holds them all, as
+/// words.
+#[cfg(target_arch = "spirv")]
+pub struct Field<'a, T: Grid> {
+    words: &'a spirv_std::RuntimeArray<u32>,
+    grid: core::marker::PhantomData<T>,
+}
+#[cfg(target_arch = "spirv")]
+impl<'a, T: Grid> Field<'a, T> {
+    #[inline(always)]
+    pub fn new(words: &'a spirv_std::RuntimeArray<u32>) -> Self {
+        Field {
+            words,
+            grid: core::marker::PhantomData,
+        }
+    }
+    #[inline(always)]
+    fn word(&self, at: usize) -> u32 {
+        unsafe { *self.words.index(at) }
+    }
+    /// The sum of the values of every grid at `position`
+    #[inline(always)]
+    pub fn sample(&self, position: impl Into<Vector3>) -> T::Value {
+        let position = position.into();
+        let mut total = T::Value::zero();
+        let grids = self.word(0) as usize;
+        let mut g = 0;
+        while g < grids {
+            let h = 1 + g * HEADER_WORDS;
+            let real = |at: usize| f32::from_bits(self.word(h + at));
+            let shape = GridShape {
+                corner: Vector3::new(real(0), real(1), real(2)),
+                size: Vector3::new(real(3), real(4), real(5)),
+                cells: [self.word(h + 6), self.word(h + 7), self.word(h + 8)],
+                interpolation: match self.word(h + 9) {
+                    0 => Interpolation::None,
+                    _ => Interpolation::Trilinear,
+                },
+                padding: match self.word(h + 10) {
+                    0 => Padding::ClampToEdge,
+                    _ => Padding::Zero,
+                },
+            };
+            let start = self.word(h + 11) as usize;
+            total = total.plus(shape.sample(position, move |i| {
+                T::Value::read(|at| self.word(at), start + i * T::Value::WORDS)
+            }));
+            g += 1;
+        }
+        total
+    }
+}

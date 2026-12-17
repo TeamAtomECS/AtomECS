@@ -557,7 +557,8 @@ impl Gpu {
                     let mut values = vec![];
                     for (i, a) in s.args.iter().enumerate() {
                         match a.key {
-                            Key::Resource(_) | Key::Random => {
+                            // For a field, its version
+                            Key::Resource(_) | Key::Random | Key::Field(_) => {
                                 values.push(((data(&s, i), 0), a.value.clone()))
                             }
                             Key::Other(_) => {
@@ -846,6 +847,18 @@ impl Gpu {
         }
     }
 
+    /// Sends the grids of a field to the GPU, unless they are there already. `version` is that of the field when it
+    /// was recorded, and stands for its bytes, which are kept in the [GpuQueue].
+    fn field(&mut self, w: &World, b: Buf, grids: TypeId, version: Vec<u8>) {
+        if self.small.get(&b).is_some_and(|(_, old)| *old == version) {
+            return;
+        }
+        let (latest, bytes) = w.resource::<GpuQueue>().fields.lock().unwrap()[&grids].clone();
+        let buf = buffer(&self.device, bytes.len());
+        self.queue.write_buffer(&buf, 0, &bytes);
+        self.small.insert(b, (buf, latest.to_le_bytes().to_vec()));
+    }
+
     /// `kernel_end`: where in the step the kernel ends. `used_later`: values that functions use which will be
     /// dispatched in later kernels before then.
     fn dispatch(
@@ -947,6 +960,8 @@ impl Gpu {
             }
         }
         let mut small: BTreeMap<Buf, Vec<u8>> = BTreeMap::new();
+        // The type of the grids of each field, and its version
+        let mut fields: BTreeMap<Buf, (TypeId, Vec<u8>)> = BTreeMap::new();
         let mut runs: BTreeMap<TypeId, Vec<u32>> = BTreeMap::new();
         let words = stages.len().div_ceil(32);
         for (i, s) in stages.iter().enumerate() {
@@ -965,6 +980,9 @@ impl Gpu {
                 match arg.key {
                     Key::Resource(_) | Key::Random => {
                         small.insert(b, arg.value.clone());
+                    }
+                    Key::Field(t) => {
+                        fields.insert(b, (t, arg.value.clone()));
                     }
                     Key::Other(_) => {
                         let v = small.entry(b).or_insert_with(|| vec![0; n * arg.size]);
@@ -994,6 +1012,8 @@ impl Gpu {
                 self.upload(w, *d);
             } else if let Some(v) = small.remove(b) {
                 self.small(*b, v)
+            } else if let Some((t, version)) = fields.remove(b) {
+                self.field(w, *b, t, version)
             }
         }
         let bufs: Vec<wgpu::Buffer> = kernel

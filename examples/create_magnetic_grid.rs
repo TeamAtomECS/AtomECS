@@ -2,6 +2,7 @@
 
 extern crate atomecs as lib;
 extern crate nalgebra;
+use lib::field::{Interpolation, Padding};
 use lib::magnetic::grid::PrecalculatedMagneticFieldGrid;
 use nalgebra::Vector3;
 use std::fs::File;
@@ -14,6 +15,8 @@ fn main() {
         extent_cells: Vector3::new(1, 1, 1),
         position: Vector3::new(0.0, 0.0, 0.0),
         grid: vec![Vector3::new(1.0, 1.0, 1.0)],
+        interpolation: Interpolation::None,
+        padding: Padding::ClampToEdge,
     };
     let file = File::create("grid.json").expect("Cant open file");
     serde_json::to_writer(file, &grid).expect("Could not serialize grid");

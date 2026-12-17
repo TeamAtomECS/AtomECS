@@ -6,6 +6,7 @@ pub use atomecs_macros::{gpu_component, per_atom};
 /// Used by the GPU kernels that `#[per_atom]` makes.
 #[doc(hidden)]
 pub mod __kernel {
+    pub use crate::field::Field;
     pub use crate::real::{Always, Pack, Stored};
     pub use atomecs_macros::{alias, module};
     #[cfg(target_arch = "spirv")]
@@ -92,13 +93,14 @@ mod host {
     pub mod __macro {
         pub use super::{Linked, OtherIndex, PerOther};
         pub use crate::atom::{Atom, AtomNumber};
+        pub use crate::field::{version as field_version, Field, Grid};
         pub use crate::gpu_data::GpuData;
         pub use crate::integrator::AtomECSBatchStrategy;
         pub use crate::random::{stream, RandomSource};
         pub use crate::record::{short_name, Arg, AtomFilter, Clears, GpuQueue, Over, Stage};
         pub use bevy::ecs::component::{Component, Mutable};
         pub use bevy::ecs::query::ArchetypeFilter;
-        pub use bevy::prelude::{Query, Res, With, Without};
+        pub use bevy::prelude::{Entity, Query, Ref, Res, With, Without};
 
         pub fn index_below<I: OtherIndex, const N: usize>(other: &I) -> usize {
             let index = other.index();

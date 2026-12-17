@@ -20,6 +20,7 @@ pub mod clear;
 pub mod constant;
 pub mod destructor;
 pub mod dipole;
+pub mod field;
 #[cfg(not(target_arch = "spirv"))]
 pub mod gpu_data;
 pub mod gravity;

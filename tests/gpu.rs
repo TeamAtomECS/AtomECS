@@ -751,3 +751,116 @@ fn gpu_matches_cpu_with_repump_loss() {
         assert_eq!(!enabled, cpu_dark.last().unwrap().contains(n), "atom {}", n);
     }
 }
+
+/// Every atom's magnetic field, by atom number, in two grids: one gives the value of the cell, and the edge outside;
+/// the other blends values, and nothing outside. Halfway through, the second grid changes.
+fn run_grids(gpu: bool) -> (Vec<(u32, V<f64>)>, Vec<(u32, V<f64>)>) {
+    use atomecs::field::{Interpolation, Padding};
+    use atomecs::magnetic::grid::*;
+    use atomecs::magnetic::MagneticFieldSampler;
+    let mut app = SimulationBuilder::default().build();
+    app.add_plugins(MagneticGridPlugin);
+    if gpu {
+        app.add_plugins(atomecs::gpu::GpuPlugin::default().read_on_cpu::<MagneticFieldSampler>());
+    }
+    app.insert_resource(Timestep { delta: 1e-6 });
+    let grid = |cells: [i32; 3], position: V<f64>, interpolation, padding| {
+        let mut values = vec![];
+        for x in 0..cells[0] {
+            for y in 0..cells[1] {
+                for z in 0..cells[2] {
+                    let (x, y, z) = (x as f64, y as f64, z as f64);
+                    values.push(V::new(x + 0.3 * y * y, y - 2.0 * z, z * x + 1.0) * 1e-4);
+                }
+            }
+        }
+        PrecalculatedMagneticFieldGrid {
+            extent_spatial: V::new(2e-3, 3e-3, 4e-3),
+            position,
+            extent_cells: V::new(cells[0], cells[1], cells[2]),
+            grid: values,
+            interpolation,
+            padding,
+        }
+    };
+    let w = app.world_mut();
+    w.spawn(grid(
+        [4, 5, 6],
+        V::zeros(),
+        Interpolation::None,
+        Padding::ClampToEdge,
+    ));
+    let blended = w
+        .spawn(grid(
+            [5, 3, 7],
+            V::new(5e-4, 0.0, -1e-3),
+            Interpolation::Trilinear,
+            Padding::Zero,
+        ))
+        .id();
+    // Inside both grids, and outside each
+    for i in 0..200u32 {
+        let r = |k: u32| ((i * 7919 + k * 104729) % 1009) as f64 / 504.5 - 1.0;
+        w.spawn((
+            Atom,
+            Mass { value: 87.0 },
+            Position {
+                pos: V::new(r(1) * 1.5e-3, r(2) * 2e-3, r(3) * 3e-3),
+            },
+            Velocity { vel: V::zeros() },
+            Force::default(),
+        ));
+    }
+    let fields = |app: &mut App| {
+        if gpu {
+            atomecs::gpu::sync(app.world_mut());
+        }
+        let w = app.world_mut();
+        let mut atoms: Vec<_> = w
+            .query_filtered::<(&AtomNumber, &MagneticFieldSampler), With<Atom>>()
+            .iter(w)
+            .map(|(n, s)| (n.0, s.field))
+            .collect();
+        atoms.sort_by_key(|x| x.0);
+        atoms
+    };
+    for _ in 0..5 {
+        app.update();
+    }
+    let before = fields(&mut app);
+    let mut changed = app
+        .world_mut()
+        .get_mut::<PrecalculatedMagneticFieldGrid>(blended)
+        .unwrap();
+    changed.grid.iter_mut().for_each(|b| *b *= -3.0);
+    for _ in 0..5 {
+        app.update();
+    }
+    (before, fields(&mut app))
+}
+
+/// Grids are sampled the same on both backends, and a grid that changes reaches the GPU.
+#[test]
+fn gpu_matches_cpu_in_magnetic_grids() {
+    let (cpu, gpu) = (run_grids(false), run_grids(true));
+    for (cpu, gpu) in [(&cpu.0, &gpu.0), (&cpu.1, &gpu.1)] {
+        assert_eq!(cpu.len(), gpu.len());
+        // Kernels sample in `f32`.
+        for ((n, b), (_, c)) in cpu.iter().zip(gpu) {
+            assert!(
+                (b - c).amax() <= 1e-6 * b.amax(),
+                "atom {}: {:?} on the CPU, {:?} on the GPU",
+                n,
+                b,
+                c
+            );
+        }
+    }
+    assert!(
+        cpu.0
+            .iter()
+            .zip(&cpu.1)
+            .any(|((_, b), (_, c))| (b - c).amax() > 1e-5),
+        "the change to the grid changes the field"
+    );
+}
