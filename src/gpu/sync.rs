@@ -6,6 +6,7 @@
 use super::graph::{GpuGraph, KernelEnd, Kind, Node};
 use super::{Gpu, Newer};
 use crate::atom::Atom;
+use crate::destructor::RemovalRequested;
 use crate::record::{Clears, GpuQueue, Op};
 use bevy::ecs::component::ComponentId;
 use bevy::ecs::schedule::{
@@ -56,6 +57,8 @@ pub(super) fn sync(
         if pending {
             g.flush(w, kernel_end);
         }
+        // Whatever looks at atoms must not see one that has left.
+        g.despawn_removed(w);
         g.download(
             w,
             |id| everything || reads.contains(&id) || writes.contains(&id),
@@ -77,7 +80,7 @@ fn begin(w: &mut World) {
 }
 
 fn end(w: &mut World) {
-    w.resource_scope(|w, mut g: Mut<Gpu>| g.flush(w, KernelEnd::EndOfStep));
+    w.resource_scope(|w, mut g: Mut<Gpu>| g.end_step(w));
 }
 
 /// Which systems and sets had their conditions met in this run
@@ -263,6 +266,12 @@ impl ScheduleBuildPass for SyncPass {
             }
         }
         known.others.extend(others);
+        // Atoms whose removal is requested are despawned at the next sync, without the CPU reading the flag. So a
+        // system that reads the flag, such as `mark_raised_flags`, needs no sync of its own: on the GPU, it never sees
+        // the flag raised.
+        known
+            .atoms
+            .remove(&w.register_component::<RemovalRequested>());
         let atoms = known.atoms.clone();
         known.others.retain(|c| !atoms.contains(c));
         // The nodes of the GpuGraph, by the key of their system: first the `#[per_atom]` systems, then each sync as it

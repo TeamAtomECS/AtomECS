@@ -5,7 +5,7 @@ use bevy::{app::TaskPoolThreadAssignmentPolicy, log::LogPlugin, prelude::*};
 use crate::{
     destructor::DestroyAtomsPlugin, gravity::GravityPlugin, initiate::InitiatePlugin,
     integrator::IntegrationPlugin, magnetic::MagneticsPlugin,
-    output::console_output::console_output, schedule::SimulationSet,
+    output::console_output::{console_output, console_output_is_due}, schedule::SimulationSet,
     sim_region::SimulationRegionPlugin,
 };
 
@@ -80,7 +80,12 @@ impl Default for SimulationBuilder {
         builder.app.add_plugins(SimulationRegionPlugin);
         builder.app.add_plugins(GravityPlugin);
         builder.app.add_plugins(InitiatePlugin);
-        builder.app.add_systems(Update, console_output.in_set(SimulationSet::Output));
+        builder.app.add_systems(
+            Update,
+            console_output
+                .run_if(console_output_is_due)
+                .in_set(SimulationSet::Output),
+        );
         builder
     }
 }

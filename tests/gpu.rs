@@ -375,8 +375,19 @@ fn make_atoms_at_centre(mut made: Local<u32>, mut commands: Commands) {
     }
 }
 
-/// The atoms left after each step, by atom number, with their final positions
-fn run_leaving_region(gpu: bool) -> (Vec<Vec<u32>>, Vec<(u32, V<f64>)>) {
+/// What [run_leaving_region] saw
+struct LeavingRegion {
+    /// The atoms left at each sync, by atom number
+    left: Vec<Vec<u32>>,
+    /// The atoms left at the end, by atom number, with their positions
+    last: Vec<(u32, V<f64>)>,
+    /// The number of atom entities after each step, before any sync
+    entities_after_each_step: Vec<usize>,
+}
+
+/// Runs 200 steps in which atoms leave the simulation region and new ones are made, and looks at the atoms every
+/// `steps_between_syncs` steps, after a sync on the GPU.
+fn run_leaving_region(gpu: bool, steps_between_syncs: usize) -> LeavingRegion {
     use atomecs::shapes::{Cuboid, Cylinder, Sphere};
     use atomecs::sim_region::{SimulationVolume, VolumeType};
     let mut app = SimulationBuilder::default().build();
@@ -437,13 +448,17 @@ fn run_leaving_region(gpu: bool) -> (Vec<Vec<u32>>, Vec<(u32, V<f64>)>) {
             },
         ));
     }
-    let mut left = vec![];
-    for _ in 0..200 {
+    let (mut left, mut entities_after_each_step) = (vec![], vec![]);
+    for step in 1..=200 {
         app.update();
-        if gpu {
-            atomecs::gpu::sync(app.world_mut());
-        }
         let w = app.world_mut();
+        entities_after_each_step.push(w.query_filtered::<(), With<Atom>>().iter(w).count());
+        if step % steps_between_syncs != 0 {
+            continue;
+        }
+        if gpu {
+            atomecs::gpu::sync(w);
+        }
         let mut numbers: Vec<u32> = w
             .query_filtered::<&AtomNumber, With<Atom>>()
             .iter(w)
@@ -459,14 +474,18 @@ fn run_leaving_region(gpu: bool) -> (Vec<Vec<u32>>, Vec<(u32, V<f64>)>) {
         .map(|(n, p)| (n.0, p.pos))
         .collect();
     last.sort_by_key(|x| x.0);
-    (left, last)
+    LeavingRegion {
+        left,
+        last,
+        entities_after_each_step,
+    }
 }
 
 /// Atoms leave the simulation region at the same step on both backends, and new atoms that take their slots stay.
 #[test]
 fn gpu_matches_cpu_while_atoms_leave_region() {
-    let ((cpu_left, cpu_last), (gpu_left, gpu_last)) =
-        (run_leaving_region(false), run_leaving_region(true));
+    let (cpu, gpu) = (run_leaving_region(false, 1), run_leaving_region(true, 1));
+    let (cpu_left, cpu_last, gpu_left, gpu_last) = (cpu.left, cpu.last, gpu.left, gpu.last);
     let first_atoms_left = cpu_left
         .last()
         .unwrap()
@@ -490,6 +509,64 @@ fn gpu_matches_cpu_while_atoms_leave_region() {
             p,
             q
         );
+    }
+}
+
+/// On the GPU, atoms that leave are despawned when something next looks at atoms, or every 10 steps as
+/// `GpuSyncConfiguration` says by default, rather than in the step they leave. Until then kernels skip them, so the
+/// same atoms are left as on the CPU.
+#[test]
+fn gpu_puts_off_removal_until_atoms_are_looked_at() {
+    for steps_between_syncs in [25, 200] {
+        let (cpu, gpu) = (
+            run_leaving_region(false, steps_between_syncs),
+            run_leaving_region(true, steps_between_syncs),
+        );
+        assert_eq!(cpu.left, gpu.left, "the same atoms are left at each look");
+        for ((n, p), (_, q)) in cpu.last.iter().zip(&gpu.last) {
+            assert!(
+                (p - q).amax() < 1e-9,
+                "atom {}: {:?} on the CPU, {:?} on the GPU",
+                n,
+                p,
+                q
+            );
+        }
+        // Atoms that left, and are not yet despawned on the GPU, after each step
+        let waiting: Vec<usize> = gpu
+            .entities_after_each_step
+            .iter()
+            .zip(&cpu.entities_after_each_step)
+            .map(|(g, c)| g - c)
+            .collect();
+        assert!(
+            waiting.iter().any(|&n| n > 0),
+            "removal was put off: {:?}",
+            waiting
+        );
+        // Atoms removed on the CPU in each step: 400 to begin with, and 3 made in each step.
+        let removed: Vec<usize> = (0..waiting.len())
+            .map(|step| {
+                let before = match step {
+                    0 => 400,
+                    _ => cpu.entities_after_each_step[step - 1],
+                };
+                before + 3 - cpu.entities_after_each_step[step]
+            })
+            .collect();
+        // The GPU despawns removed atoms at least every 10 steps: those still waiting all left in the last 10 steps.
+        for (step, n) in waiting.iter().enumerate() {
+            let removed_in_last_10_steps: usize =
+                removed[step.saturating_sub(9)..=step].iter().sum();
+            assert!(
+                *n <= removed_in_last_10_steps,
+                "after step {}, {} atoms wait, but only {} left in the last 10 steps: {:?}",
+                step + 1,
+                n,
+                removed_in_last_10_steps,
+                waiting
+            );
+        }
     }
 }
 

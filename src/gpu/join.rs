@@ -233,6 +233,9 @@ pub struct Context<'a> {
     /// Values of atoms, linked or not, whose register scope at the end of the kernel is
     /// [Persisted](super::graph::RegisterScope::Persisted): something may read them later, so they are stored.
     pub persisted: &'a BTreeSet<Data>,
+    /// The flag [RemovalRequested](crate::destructor::RemovalRequested), once something can raise it. Kernels skip
+    /// atoms whose flag is raised.
+    pub removal_requested: Option<Data>,
 }
 
 type Functions = HashMap<Handle<naga::Function>, Handle<naga::Function>>;
@@ -577,6 +580,23 @@ impl Library {
             );
         }
         bind(Buf::Has, "has_b".into(), "read", "array<u32>".into());
+        // If a function of this kernel uses the flag, it is already bound, as its struct of one number.
+        let skip_removed = match cx.removal_requested {
+            Some(d) => {
+                let field = match load.contains(&d) || written.contains(&d) {
+                    true => fields(&text, &ty(&d)).remove(0),
+                    false => String::new(),
+                };
+                bind(
+                    Buf::Data(d),
+                    format!("buf_{}", name(&d)),
+                    "read",
+                    "array<u32>".into(),
+                );
+                format!("  if u32(buf_{}[i]{field}) != 0u {{ return; }}\n", name(&d))
+            }
+            None => String::new(),
+        };
         let random = vars.keys().find(|d| d.0 == Key::Random);
         if random.is_some() {
             bind(Buf::Number, "number_b".into(), "read", "array<u32>".into());
@@ -773,7 +793,7 @@ impl Library {
                 }
             })
             .collect();
-        wgsl += &format!("\n@compute @workgroup_size(256)\nfn main(@builtin(global_invocation_id) id: vec3<u32>) {{\n  let i = id.x;\n  if i >= arrayLength(&has_b) / {HAS_WORDS}u {{ return; }}\n  if (has_b[i * {HAS_WORDS}u] & 1u) == 0u {{ return; }}\n{l}{body}{s}}}\n");
+        wgsl += &format!("\n@compute @workgroup_size(256)\nfn main(@builtin(global_invocation_id) id: vec3<u32>) {{\n  let i = id.x;\n  if i >= arrayLength(&has_b) / {HAS_WORDS}u {{ return; }}\n  if (has_b[i * {HAS_WORDS}u] & 1u) == 0u {{ return; }}\n{skip_removed}{l}{body}{s}}}\n");
         Joined {
             wgsl,
             bufs,
