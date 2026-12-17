@@ -10,7 +10,7 @@
 //!
 //! On the GPU, an atom whose flag a kernel raises is left out of every later kernel at once, but its entity is
 //! despawned later, so that the CPU need not wait for the GPU in every step: before the next CPU system that looks at
-//! atoms, or at [sync](crate::gpu::sync), and at least every 10 steps while atoms are made, so that new atoms can take
+//! atoms, at [sync](crate::gpu::sync), and every few steps, as `GpuSyncConfiguration` says, so that new atoms can take
 //! its entity. No system that looks at atoms sees it. The flag is never raised on the CPU, and the atom is not marked
 //! [ToBeDestroyed].
 

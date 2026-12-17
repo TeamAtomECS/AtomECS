@@ -512,9 +512,9 @@ fn gpu_matches_cpu_while_atoms_leave_region() {
     }
 }
 
-/// On the GPU, atoms that leave are despawned when something next looks at atoms, rather than in the step they
-/// leave. While atoms are made, it is also done every 10 steps, so that new atoms can take their entities. Until then
-/// kernels skip them, so the same atoms are left as on the CPU.
+/// On the GPU, atoms that leave are despawned when something next looks at atoms, or every 10 steps as
+/// `GpuSyncConfiguration` says by default, rather than in the step they leave. Until then kernels skip them, so the
+/// same atoms are left as on the CPU.
 #[test]
 fn gpu_puts_off_removal_until_atoms_are_looked_at() {
     for steps_between_syncs in [25, 200] {
@@ -554,8 +554,7 @@ fn gpu_puts_off_removal_until_atoms_are_looked_at() {
                 before + 3 - cpu.entities_after_each_step[step]
             })
             .collect();
-        // Atoms are made in every step, so the GPU despawns removed atoms at least every 10 steps: those still waiting
-        // all left in the last 10 steps.
+        // The GPU despawns removed atoms at least every 10 steps: those still waiting all left in the last 10 steps.
         for (step, n) in waiting.iter().enumerate() {
             let removed_in_last_10_steps: usize =
                 removed[step.saturating_sub(9)..=step].iter().sum();

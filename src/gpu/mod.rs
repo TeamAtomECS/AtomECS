@@ -40,8 +40,8 @@
 //! # Removing atoms
 //!
 //! Kernels leave out an atom as soon as one raises its [RemovalRequested] flag. Its entity is despawned at the next
-//! sync, so that no CPU system that looks at atoms sees it, and at the end of a step at least every
-//! [MOST_STEPS_BEFORE_DESPAWNING_REMOVED] steps while atoms are made, so that new atoms can take its entity. A CPU
+//! sync, so that no CPU system that looks at atoms sees it, and at the end of every
+//! [GpuSyncConfiguration::gpu_atom_removal_every] steps (10 by default), so that new atoms can take its entity. A CPU
 //! system that looks at atoms waits for the GPU, so give one that only acts in some steps a run condition that says
 //! so: its sync then only runs in those steps.
 //!
@@ -97,6 +97,7 @@ impl GpuPlugin {
 impl Plugin for GpuPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(GpuQueue::default());
+        app.init_resource::<GpuSyncConfiguration>();
         let mut gpu = Gpu::new(&self.kernels);
         gpu.read_on_cpu.extend(&self.read_on_cpu);
         app.insert_resource(gpu);
@@ -201,10 +202,8 @@ pub struct Gpu {
     read_on_cpu: HashSet<TypeId>,
     /// Values not stored that have been asked for, and logged
     logged_not_kept: HashSet<Data>,
-    /// Whether atoms have been made since removed atoms were last despawned
-    spawned_since_despawning_removed: bool,
-    /// Steps since removed atoms were last despawned
-    steps_since_despawning_removed: u32,
+    /// Steps since removed atoms were last despawned for [GpuSyncConfiguration::gpu_atom_removal_every]
+    steps_since_atom_removal: u32,
     /// The order in which the step uses each value, from the schedule. Its `Display` lists it.
     pub graph: GpuGraph,
     pub counts: Counts,
@@ -272,9 +271,21 @@ const LIST_RAISED: &str = "
 /// Most steps that the CPU may run ahead of the GPU
 const AHEAD: usize = 24;
 
-/// While atoms are being made, removed atoms are despawned at least this often, in steps, so that Bevy can give their
-/// entities, and so their slots, to new atoms. Otherwise they are despawned when something on the CPU looks at atoms.
-pub const MOST_STEPS_BEFORE_DESPAWNING_REMOVED: u32 = 10;
+/// When the GPU backend despawns atoms that kernels removed, besides before CPU systems that look at atoms. Each time,
+/// the CPU waits for the GPU.
+#[derive(Resource, Clone, Copy, Debug)]
+pub struct GpuSyncConfiguration {
+    /// Removed atoms are despawned every this many steps, so that new atoms can take their entities, and so their
+    /// slots on the GPU. 0: only before CPU systems that look at atoms, and at [sync]. Default 10.
+    pub gpu_atom_removal_every: u32,
+}
+impl Default for GpuSyncConfiguration {
+    fn default() -> Self {
+        GpuSyncConfiguration {
+            gpu_atom_removal_every: 10,
+        }
+    }
+}
 
 /// The value of [RemovalRequested] of each atom
 fn removal_requested() -> Data {
@@ -355,8 +366,7 @@ impl Gpu {
             // Kernels skip atoms whose removal is requested, so every atom must have its flag, and keep it.
             read_on_cpu: [TypeId::of::<RemovalRequested>()].into(),
             logged_not_kept: Default::default(),
-            spawned_since_despawning_removed: false,
-            steps_since_despawning_removed: 0,
+            steps_since_atom_removal: 0,
             graph: Default::default(),
             counts: Default::default(),
             log: vec![],
@@ -572,7 +582,6 @@ impl Gpu {
                         }
                     }
                     self.words[s] = words;
-                    self.spawned_since_despawning_removed = true;
                     changes.new.insert(s, e);
                     changes.touched.insert(s);
                 }
@@ -1083,8 +1092,6 @@ impl Gpu {
     /// Despawns the atoms whose removal a kernel requested since this was last done. Until then, kernels skip them:
     /// they are frozen as they were when they left.
     fn despawn_removed(&mut self, w: &mut World) {
-        self.steps_since_despawning_removed = 0;
-        self.spawned_since_despawning_removed = false;
         let Some(c) = self.columns.get(&removal_requested()) else {
             return;
         };
@@ -1111,14 +1118,17 @@ impl Gpu {
         self.columns.get_mut(&removal_requested()).unwrap().newer = Newer::Neither;
     }
 
-    /// At the end of each step: despawns removed atoms if atoms are being made and it has not been done for
-    /// [MOST_STEPS_BEFORE_DESPAWNING_REMOVED] steps.
+    /// At the end of each step: despawns removed atoms every [GpuSyncConfiguration::gpu_atom_removal_every] steps.
     fn end_step(&mut self, w: &mut World) {
         self.flush(w, KernelEnd::EndOfStep);
-        self.steps_since_despawning_removed += 1;
-        if self.spawned_since_despawning_removed
-            && self.steps_since_despawning_removed >= MOST_STEPS_BEFORE_DESPAWNING_REMOVED
-        {
+        let every = w
+            .get_resource::<GpuSyncConfiguration>()
+            .copied()
+            .unwrap_or_default()
+            .gpu_atom_removal_every;
+        self.steps_since_atom_removal += 1;
+        if every > 0 && self.steps_since_atom_removal >= every {
+            self.steps_since_atom_removal = 0;
             self.despawn_removed(w);
         }
     }
