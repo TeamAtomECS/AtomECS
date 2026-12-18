@@ -3,220 +3,90 @@
 //! This module tests entities to see if they should be deleted, based on their
 //! position compared to any defined simulation volumes.
 
-// This module assumes that all 'atoms' have the `RegionTestResult` attached.
-// Perhaps there is some nice macro I can write to produce the required attachment systems?
-// This pattern is also used elsewhere, eg `MagneticFieldSampler`.
-
-use crate::atom::Position;
-use crate::initiate::NewlyCreated;
+use crate::atom::Atom;
+use crate::clear::clear_values;
+use crate::destructor::DestroyAtomsPlugin;
+use crate::integrator::AtomECSBatchStrategy;
+use crate::schedule::{configure_simulation_sets, SimulationSet};
 use crate::shapes::{Cuboid, Cylinder, Sphere, Volume};
-use crate::simulation::Plugin;
-use specs::prelude::*;
-use std::marker::PhantomData;
+pub use atomecs_kernels::sim_region::*;
+use bevy::prelude::*;
 
-pub enum VolumeType {
-    /// Entities within the volume are accepted
-    Inclusive,
-    /// Entities outside the volume are accepted, entities within are rejected.
-    Exclusive,
-}
-
-/// All possible results of region testing.
-enum Result {
-    /// The entity has not yet been tested
-    Untested,
-    /// The entity has been tested and failed at least once, but has not yet been outright rejected.
-    Failed,
-    /// The entity has been accepted _so far_.
-    Accept,
-    /// The entity is outright rejected.
-    Reject,
+/// True if there is a simulation volume of this shape. Lets the GPU backend skip a sync when there is none.
+fn any_volume<T: Volume + Component>(
+    volumes: Query<(), (With<T>, With<SimulationVolume>)>,
+) -> bool {
+    !volumes.is_empty()
 }
 
-/// Component that marks an entity should be region tested.
-struct RegionTest {
-    result: Result,
-}
-impl Component for RegionTest {
-    type Storage = VecStorage<Self>;
-}
-
-pub struct SimulationVolume {
-    pub volume_type: VolumeType,
-}
-impl Component for SimulationVolume {
-    type Storage = HashMapStorage<Self>;
-}
-
-/// Performs region tests for the defined volume type `T`.
-///
-/// For [VolumeType](struct.VolumeType.html)s that are `Inclusive`, the
-/// test result is set to either `Failed` or `Accept`, depending on whether
-/// the volume contains the entity. No entity is outright rejected.
-///
-/// For [VolumeType](struct.VolumeType.html)s that are `Exclusive`, the test
-/// result is set to `Reject` if the volume contains the entity.
-struct RegionTestSystem<T: Volume> {
-    marker: PhantomData<T>,
-}
-impl<'a, T> System<'a> for RegionTestSystem<T>
-where
-    T: Volume + Component,
-{
-    type SystemData = (
-        ReadStorage<'a, T>,
-        ReadStorage<'a, SimulationVolume>,
-        WriteStorage<'a, RegionTest>,
-        ReadStorage<'a, Position>,
-    );
-
-    fn run(&mut self, (volumes, sim_volumes, mut test_results, positions): Self::SystemData) {
-        for (volume, sim_volume, vol_pos) in (&volumes, &sim_volumes, &positions).join() {
-            for (result, pos) in (&mut test_results, &positions).join() {
-                match result.result {
-                    Result::Reject => (),
-                    _ => {
-                        let contained = volume.contains(&vol_pos.pos, &pos.pos);
-                        match sim_volume.volume_type {
-                            VolumeType::Inclusive => {
-                                if contained {
-                                    result.result = Result::Accept;
-                                } else if let Result::Untested = result.result {
-                                    result.result = Result::Failed
-                                }
-                            }
-                            VolumeType::Exclusive => {
-                                if contained {
-                                    result.result = Result::Reject;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+/// Notes whether any simulation volume is inclusive, for [request_removal_outside_region].
+fn update_simulation_volumes(
+    volumes: Query<&SimulationVolume>,
+    mut state: ResMut<WorldSimulationVolumeState>,
+) {
+    let an_inclusive_volume_exists = volumes.iter().any(|v| v.is_inclusive());
+    if state.an_inclusive_volume_exists != an_inclusive_volume_exists {
+        state.an_inclusive_volume_exists = an_inclusive_volume_exists;
     }
 }
 
-/// This system sets all [RegionTest](struct.RegionTest.html) results
-/// to the value `Result::Untested`.
-struct ClearRegionTestSystem;
-impl<'a> System<'a> for ClearRegionTestSystem {
-    type SystemData = WriteStorage<'a, RegionTest>;
-
-    fn run(&mut self, mut tests: Self::SystemData) {
-        for test in (&mut tests).join() {
-            test.result = Result::Untested;
-        }
-    }
-}
-
-/// This system deletes all entities with a [RegionTest](struct.RegionTest.html)
-/// component with `Result::Reject` or `Result::Failed`.
-struct DeleteFailedRegionTestsSystem;
-impl<'a> System<'a> for DeleteFailedRegionTestsSystem {
-    type SystemData = (Entities<'a>, ReadStorage<'a, RegionTest>);
-
-    fn run(&mut self, (ents, tests): Self::SystemData) {
-        for (entity, test) in (&ents, &tests).join() {
-            match test.result {
-                Result::Reject | Result::Failed => {
-                    ents.delete(entity).expect("Could not delete entity")
-                }
-                _ => (),
-            }
-        }
-    }
-}
-
-/// This sytem attaches [RegionTest](struct.RegionTest.html) components
-/// to all entities that are [NewlyCreated](struct.NewlyCreated.html).
-struct AttachRegionTestsToNewlyCreatedSystem;
-impl<'a> System<'a> for AttachRegionTestsToNewlyCreatedSystem {
-    type SystemData = (
-        Entities<'a>,
-        ReadStorage<'a, NewlyCreated>,
-        Read<'a, LazyUpdate>,
-    );
-    fn run(&mut self, (ent, newly_created, updater): Self::SystemData) {
-        for (ent, _nc) in (&ent, &newly_created).join() {
-            updater.insert(
-                ent,
-                RegionTest {
-                    result: Result::Untested,
-                },
-            );
-        }
-    }
+#[derive(PartialEq, Clone, Hash, Debug, Eq, SystemSet)]
+pub enum SimRegionSet {
+    Set,
+    RegionTestVolume,
 }
 
 /// This plugin implements simulation bounds, and the removal of atoms which leave them.
-/// 
+///
 /// See also [crate::sim_region]
 #[derive(Default)]
 pub struct SimulationRegionPlugin;
 impl Plugin for SimulationRegionPlugin {
-    fn build(&self, builder: &mut crate::simulation::SimulationBuilder) {
-        add_systems_to_dispatch(&mut builder.dispatcher_builder, &[]);
-        register_components(&mut builder.world);
+    fn build(&self, app: &mut App) {
+        // Atoms outside the region only have their `RemovalRequested` flag raised. Removing them is left to the one
+        // plugin that removes atoms.
+        assert!(
+            app.is_plugin_added::<DestroyAtomsPlugin>(),
+            "add DestroyAtomsPlugin before SimulationRegionPlugin: it removes the atoms that leave the region"
+        );
+        configure_simulation_sets(app);
+        app.configure_sets(
+            Update,
+            SimRegionSet::RegionTestVolume
+                // The result does not depend on the order in which volumes are tested.
+                .ambiguous_with(SimRegionSet::RegionTestVolume),
+        );
+        app.add_systems(
+            Update,
+            (
+                // Without volumes, nothing is tested, and no atom is removed.
+                clear_values::<RegionTest>
+                    .before(SimRegionSet::RegionTestVolume)
+                    .run_if(any_with_component::<SimulationVolume>),
+                perform_region_tests::<Sphere>
+                    .in_set(SimRegionSet::RegionTestVolume)
+                    .run_if(any_volume::<Sphere>),
+                perform_region_tests::<Cuboid>
+                    .in_set(SimRegionSet::RegionTestVolume)
+                    .run_if(any_volume::<Cuboid>),
+                perform_region_tests::<Cylinder>
+                    .in_set(SimRegionSet::RegionTestVolume)
+                    .run_if(any_volume::<Cylinder>),
+                update_simulation_volumes.before(request_removal_outside_region),
+                request_removal_outside_region
+                    .after(SimRegionSet::RegionTestVolume)
+                    .before(SimulationSet::Cleanup)
+                    .run_if(any_with_component::<SimulationVolume>),
+            )
+                // Only positions are needed, so the tests may overlap with the calculation of forces.
+                .after(SimulationSet::Initialise)
+                .in_set(SimRegionSet::Set),
+        );
+        // Every atom is tested against the simulation volumes.
+        app.register_required_components::<Atom, RegionTest>();
+        app.init_resource::<WorldSimulationVolumeState>();
+        app.init_resource::<AtomECSBatchStrategy>();
     }
-    fn deps(&self) -> Vec::<Box<dyn Plugin>> {
-        Vec::new()
-    }
-}
-
-/// Adds the systems required by `sim_region` to the dispatcher.
-///
-/// #Arguments
-///
-/// `builder`: the dispatch builder to modify
-///
-/// `deps`: any dependencies that must be completed before the `sim_region` systems run.
-fn add_systems_to_dispatch(
-    builder: &mut DispatcherBuilder<'static, 'static>,
-    deps: &[&str],
-) {
-    builder.add(ClearRegionTestSystem, "clear_region_test", deps);
-    builder.add(
-        RegionTestSystem::<Sphere> {
-            marker: PhantomData,
-        },
-        "region_test_sphere",
-        &["clear_region_test"],
-    );
-    builder.add(
-        RegionTestSystem::<Cuboid> {
-            marker: PhantomData,
-        },
-        "region_test_cuboid",
-        &["region_test_sphere"],
-    );
-    builder.add(
-        RegionTestSystem::<Cylinder> {
-            marker: PhantomData,
-        },
-        "region_test_cylinder",
-        &["region_test_cuboid"],
-    );
-    builder.add(
-        DeleteFailedRegionTestsSystem,
-        "delete_region_test_failure",
-        &["region_test_cylinder"],
-    );
-    builder.add(
-        AttachRegionTestsToNewlyCreatedSystem,
-        "attach_region_tests_to_newly_created",
-        deps,
-    );
-}
-
-/// Registers resources required by magnetics to the ecs world.
-fn register_components(world: &mut World) {
-    world.register::<Sphere>();
-    world.register::<Cuboid>();
-    world.register::<Cylinder>();
-    world.register::<SimulationVolume>();
-    world.register::<RegionTest>();
 }
 
 #[cfg(test)]
@@ -224,172 +94,170 @@ pub mod tests {
     use super::*;
     use crate::atom::Position;
     use nalgebra::Vector3;
-    use specs::{Builder, DispatcherBuilder, RunNow, World};
+    use rand::Rng;
 
     #[test]
     fn test_clear_region_tests_system() {
-        let mut test_world = World::new();
-        register_components(&mut test_world);
+        let mut app = App::new();
+        app.add_plugins((DestroyAtomsPlugin, SimulationRegionPlugin));
+        // Far outside the volume, so not removed, but tested.
+        let tester = app
+            .world_mut()
+            .spawn((
+                Atom,
+                Position {
+                    pos: Vector3::new(10.0, 0.0, 0.0),
+                },
+                RegionTest {
+                    within_inclusive: true,
+                    within_exclusive: false,
+                },
+            ))
+            .id();
+        app.world_mut().spawn((
+            Position::default(),
+            Sphere { radius: 1.0 },
+            SimulationVolume {
+                volume_type: VolumeType::Exclusive,
+            },
+        ));
+        app.update();
+        let test = app.world().entity(tester).get::<RegionTest>().unwrap();
+        assert!(!test.within_inclusive && !test.within_exclusive);
+    }
 
-        let tester = test_world
-            .create_entity()
-            .with(RegionTest {
-                result: Result::Accept,
-            })
-            .build();
-
-        let mut system = ClearRegionTestSystem {};
-        system.run_now(&test_world);
-
-        let tests = test_world.read_storage::<RegionTest>();
-        let test = tests.get(tester).expect("Could not find entity");
-        match test.result {
-            Result::Untested => (),
-            _ => panic!("Result not set to Result::Untested."),
-        };
+    /// Spawns 100 atoms at random positions about a volume of shape `shape`, tests them, and checks the result of
+    /// each against `contains`.
+    fn check_contains(shape: impl Component + Volume, contains: impl Fn(Vector3<f64>) -> bool) {
+        let mut rng = rand::rng();
+        let mut app = App::new();
+        let origin = Vector3::new(1.0, 1.0, 1.0);
+        app.world_mut().spawn((
+            Position { pos: origin },
+            shape,
+            SimulationVolume {
+                volume_type: VolumeType::Inclusive,
+            },
+        ));
+        let mut tests = Vec::<(Entity, bool)>::new();
+        for _ in 0..100 {
+            let pos = Vector3::new(
+                rng.random_range(-2.0..2.0),
+                rng.random_range(-2.0..2.0),
+                rng.random_range(-2.0..2.0),
+            );
+            let entity = app
+                .world_mut()
+                .spawn((Atom, RegionTest::default(), Position { pos }))
+                .id();
+            tests.push((entity, contains(pos - origin)));
+        }
+        app.add_systems(
+            Update,
+            (
+                perform_region_tests::<Sphere>,
+                perform_region_tests::<Cuboid>,
+            ),
+        );
+        app.init_resource::<AtomECSBatchStrategy>();
+        app.update();
+        for (entity, inside) in tests {
+            let test = app.world().entity(entity).get::<RegionTest>().unwrap();
+            assert_eq!(test.within_inclusive, inside);
+            assert!(!test.within_exclusive);
+        }
     }
 
     #[test]
     fn test_sphere_contains() {
-        use rand;
-        use rand::Rng;
-        use specs::Entity;
-        let mut rng = rand::thread_rng();
-
-        let mut test_world = World::new();
-        register_components(&mut test_world);
-        test_world.register::<Position>();
-
-        let sphere_pos = Vector3::new(1.0, 1.0, 1.0);
-        let sphere_radius = 1.0;
-        test_world
-            .create_entity()
-            .with(Position { pos: sphere_pos })
-            .with(Sphere {
-                radius: sphere_radius,
-            })
-            .with(SimulationVolume {
-                volume_type: VolumeType::Inclusive,
-            })
-            .build();
-
-        // Create 100 entities at random positions. Save the expected value of their result.
-        let mut tests = Vec::<(Entity, bool)>::new();
-        for _ in 1..100 {
-            let pos = Vector3::new(
-                rng.gen_range(-2.0..2.0),
-                rng.gen_range(-2.0..2.0),
-                rng.gen_range(-2.0..2.0),
-            );
-            let entity = test_world
-                .create_entity()
-                .with(RegionTest {
-                    result: Result::Untested,
-                })
-                .with(Position { pos })
-                .build();
-
-            let delta = pos - sphere_pos;
-            tests.push((entity, delta.norm_squared() < sphere_radius * sphere_radius));
-        }
-
-        let mut system = RegionTestSystem::<Sphere> {
-            marker: PhantomData,
-        };
-        system.run_now(&test_world);
-
-        let test_results = test_world.read_storage::<RegionTest>();
-        for (entity, result) in tests {
-            let test_result = test_results.get(entity).expect("Could not find entity");
-            match test_result.result {
-                Result::Failed => assert!(!result, "Incorrect Failed"),
-                Result::Accept => assert!(result, "Incorrect Accept"),
-                _ => panic!("Result must be either Failed or Accept"),
-            }
-        }
+        check_contains(Sphere { radius: 1.0 }, |delta| delta.norm_squared() < 1.0);
     }
 
     #[test]
     fn test_cuboid_contains() {
-        use rand;
-        use rand::Rng;
-        use specs::Entity;
-        let mut rng = rand::thread_rng();
-
-        let mut test_world = World::new();
-        register_components(&mut test_world);
-        test_world.register::<Position>();
-
-        let cuboid_pos = Vector3::new(1.0, 1.0, 1.0);
         let half_width = Vector3::new(0.2, 0.3, 0.1);
-        test_world
-            .create_entity()
-            .with(Position { pos: cuboid_pos })
-            .with(Cuboid {
-                half_width,
-            })
-            .with(SimulationVolume {
-                volume_type: VolumeType::Inclusive,
-            })
-            .build();
+        check_contains(Cuboid { half_width }, |delta| {
+            delta[0].abs() < half_width[0]
+                && delta[1].abs() < half_width[1]
+                && delta[2].abs() < half_width[2]
+        });
+    }
 
-        // Create 100 entities at random positions. Save the expected value of their result.
-        let mut tests = Vec::<(Entity, bool)>::new();
-        for _ in 1..100 {
-            let pos = Vector3::new(
-                rng.gen_range(-2.0..2.0),
-                rng.gen_range(-2.0..2.0),
-                rng.gen_range(-2.0..2.0),
-            );
-            let entity = test_world
-                .create_entity()
-                .with(RegionTest {
-                    result: Result::Untested,
-                })
-                .with(Position { pos })
-                .build();
-
-            let delta = pos - cuboid_pos;
-            tests.push((
-                entity,
-                delta[0].abs() < half_width[0]
-                    && delta[1].abs() < half_width[1]
-                    && delta[2].abs() < half_width[2],
-            ));
-        }
-
-        let mut system = RegionTestSystem::<Cuboid> {
-            marker: PhantomData,
-        };
-        system.run_now(&test_world);
-
-        let test_results = test_world.read_storage::<RegionTest>();
-        for (entity, result) in tests {
-            let test_result = test_results.get(entity).expect("Could not find entity");
-            match test_result.result {
-                Result::Failed => assert!(!result, "Incorrect Failed"),
-                Result::Accept => assert!(result, "Incorrect Accept"),
-                _ => panic!("Result must be either Failed or Accept"),
-            }
-        }
+    /// Only [DestroyAtomsPlugin] removes atoms, so the region needs it.
+    #[test]
+    #[should_panic(expected = "add DestroyAtomsPlugin before SimulationRegionPlugin")]
+    fn test_region_needs_destroy_atoms_plugin() {
+        App::new().add_plugins(SimulationRegionPlugin);
     }
 
     #[test]
     fn test_region_tests_are_added() {
-        let mut test_world = World::new();
-        register_components(&mut test_world);
-        test_world.register::<NewlyCreated>();
-        let mut builder = DispatcherBuilder::new();
-        add_systems_to_dispatch(&mut builder, &[]);
-        let mut dispatcher = builder.build();
-        dispatcher.setup(&mut test_world);
+        let mut app = App::new();
+        app.add_plugins((DestroyAtomsPlugin, SimulationRegionPlugin));
+        let sampler_entity = app.world_mut().spawn(Atom).id();
+        assert!(app.world().entity(sampler_entity).contains::<RegionTest>());
+    }
 
-        let sampler_entity = test_world.create_entity().with(NewlyCreated).build();
+    /// Atoms are removed if outside every inclusive volume, or inside an exclusive one, including in their first step.
+    #[test]
+    fn test_atoms_outside_region_are_removed() {
+        let mut app = App::new();
+        app.add_plugins((DestroyAtomsPlugin, SimulationRegionPlugin));
+        app.world_mut().spawn((
+            Position::default(),
+            Sphere { radius: 1.0 },
+            SimulationVolume {
+                volume_type: VolumeType::Inclusive,
+            },
+        ));
+        app.world_mut().spawn((
+            Position {
+                pos: Vector3::new(0.5, 0.0, 0.0),
+            },
+            Sphere { radius: 0.1 },
+            SimulationVolume {
+                volume_type: VolumeType::Exclusive,
+            },
+        ));
+        let mut atom_at = |x: f64| {
+            app.world_mut()
+                .spawn((
+                    Atom,
+                    Position {
+                        pos: Vector3::new(x, 0.0, 0.0),
+                    },
+                ))
+                .id()
+        };
+        let (inside, outside, excluded) = (atom_at(0.0), atom_at(2.0), atom_at(0.5));
+        app.update();
+        assert!(app.world().get_entity(inside).is_ok());
+        assert!(app.world().get_entity(outside).is_err());
+        assert!(app.world().get_entity(excluded).is_err());
+    }
 
-        dispatcher.dispatch(&test_world);
-        test_world.maintain();
-
-        let samplers = test_world.read_storage::<RegionTest>();
-        assert!(samplers.contains(sampler_entity));
+    /// With only exclusive volumes, atoms outside them stay.
+    #[test]
+    fn test_atoms_stay_without_inclusive_volumes() {
+        let mut app = App::new();
+        app.add_plugins((DestroyAtomsPlugin, SimulationRegionPlugin));
+        app.world_mut().spawn((
+            Position::default(),
+            Sphere { radius: 1.0 },
+            SimulationVolume {
+                volume_type: VolumeType::Exclusive,
+            },
+        ));
+        let atom = app
+            .world_mut()
+            .spawn((
+                Atom,
+                Position {
+                    pos: Vector3::new(2.0, 0.0, 0.0),
+                },
+            ))
+            .id();
+        app.update();
+        assert!(app.world().get_entity(atom).is_ok());
     }
 }

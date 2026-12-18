@@ -1,11 +1,6 @@
 # AtomECS
-> Simulate cold atoms with rust.
 
-
-
-Paper out now on [arxiv](https://arxiv.org/abs/2105.06447)
-
-**NOTE: Work is ongoing to change the backend from specs to bevy** - see the `bevy` branch and [this issue](https://github.com/TeamAtomECS/AtomECS/issues/3) for details! You can also run a number of demos from the bevy branch in your browser [here](https://teamatomecs.github.io/AtomECSDemos/).
+> Simulate cold atoms with rust \[[arxiv](https://arxiv.org/abs/2105.06447)\]
 
 [![crate_version](https://img.shields.io/crates/v/atomecs.svg?style=flat)](https://crates.io/crates/atomecs)
 [![crate_version](https://img.shields.io/badge/docs-latest-blue.svg?style=flat)](https://docs.rs/atomecs)
@@ -25,6 +20,7 @@ Paper out now on [arxiv](https://arxiv.org/abs/2105.06447)
 * Simulations can be wrapped using python/matlab, as shown in the [source_optimisation_example](https://github.com/TeamAtomECS/source_optimisation_example) or the [matlab examples](https://github.com/TeamAtomECS/matlab_examples).
 * Optical dipole force traps.
 * Confinement of atoms by magnetic fields, e.g. quadrupole and TOP traps.
+* **New:** Automatic GPU acceleration
 
 # Getting Started
 
@@ -37,17 +33,25 @@ You can build the program documentation using `cargo doc`.
 
 ## Data-oriented design
 
-`atomecs` follows the data-oriented Entity-Component-System (ECS) pattern, which is implemented using [specs](https://github.com/slide-rs/specs).
+`atomecs` follows the data-oriented Entity-Component-System (ECS) pattern, which is implemented using [bevy ECS](https://github.com/bevyengine/bevy/tree/main/crates/bevy_ecs).
 ECS is well suited to high-performance simulations, and is sufficiently flexible to accomodate changing design goals.
 
 _If you are unfamiliar with data-oriented design - for instance, if you come from an object-oriented background - it is strongly recommended that you read up before diving into the code._ Some useful ECS resources are:
 * Mike Acton's [GDC talk](https://www.youtube.com/watch?v=p65Yt20pw0g), which discusses the advantages of ECS + DOD (in the context of the Unity game engine).
-* The [specs book](https://specs.amethyst.rs/docs/tutorials/) which describes the ECS used in `atomecs`.
+* The [bevy ECS docs](https://docs.rs/bevy_ecs/latest/bevy_ecs/) which describes the ECS used in `atomecs`.
 * Although written for Unity/C#, the concepts in the [Unity Entities Package Documentation](https://docs.unity3d.com/Packages/com.unity.entities@0.14/manual/ecs_core.html) are very useful to understand.
+
+## GPU Acceleration
+
+Many of `atomecs` systems can be compiled to run on the GPU. This gives around a x50 speedup in step time for 1 million atoms on a typical personal workstation.
+- `[per_atom]` is used to denote systems that are per-atom functions. These can be compiled for both CPU and GPU with no change required.
+- Compiling `atomecs` into kernels for the gpu requires the `nightly` rust toolchain and `cargo-gpu`, which you can obtain via `cargo install cargo-gpu --version 0.11.0`.
+- Add `GpuPlugin` to the app and `atomecs` will automatically use GPU kernels in place of CPU-side systems.
+- `atomecs` handles syncing data to and from the GPU as and when needed by the CPU-side systems.
 
 ## Current Limitations
 
-* atom-atom interactions are not implemented. Most of our current work deals with atom sources, which have low steady-state number densities, so we haven't implemented this. Results for steady-state 3D MOTs should be interpreted carefully.
+* atom-atom interactions are not implemented (although work has been underway on collisions). Most of our current work deals with atom sources, which have low steady-state number densities, so we haven't implemented this. Results for steady-state 3D MOTs should be interpreted carefully.
 
 # Getting Involved
 
@@ -58,10 +62,12 @@ If you would like to submit a contribution:
 * Freely develop and change your own fork.
 * When a feature is finished, raise a pull request to merge your changes back into the AtomECS repository. The team will openly review your code and suggest changes/improvements.
 
-## The Team
+## Noted contributors
 
 The current developers of `atomecs` are:
 * Dr. [Elliot Bentine](https://github.com/ElliotB256), Oxford
+
+Previous developers
 * Dr. [Tiffany Harte](https://github.com/tiffanyharte), Cambridge
 * [Xuhui Chen](https://github.com/Pi-sun), Oxford
 * [Maurice Zeuner](https://github.com/MauriceZeuner), Cambridge

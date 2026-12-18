@@ -1,0 +1,90 @@
+//! The GPU kernels of AtomECS: one for each `#[per_atom]` function, and each transition it is used with.
+//!
+//! `atomecs`'s `build.rs` builds it twice, whenever it, `kernels` or `macros` changes: once for any GPU, and once with
+//! the `int64` feature, for GPUs with 64-bit integers, on which random numbers are faster.
+//!
+//! Kernels which a user's own functions or transitions need are made in the same way, in a crate of their own: see
+//! `examples/custom_kernels`.
+#![cfg(target_arch = "spirv")]
+#![no_std]
+
+/// Kernels that do not depend on the transition.
+pub mod common {
+    use atomecs::atom::*;
+    use atomecs::clear::*;
+    use atomecs::destructor::*;
+    use atomecs::dipole::force::*;
+    use atomecs::dipole::*;
+    use atomecs::gravity::*;
+    use atomecs::integrator::*;
+    use atomecs::laser::frame::*;
+    use atomecs::laser::gaussian::*;
+    use atomecs::laser::intensity::*;
+    use atomecs::laser::intensity_gradient::*;
+    use atomecs::laser_cooling::doppler::*;
+    use atomecs::laser_cooling::*;
+    use atomecs::magnetic::analytic::*;
+    use atomecs::magnetic::force::*;
+    use atomecs::magnetic::grid::*;
+    use atomecs::magnetic::quadrupole::*;
+    use atomecs::magnetic::uniform::*;
+    use atomecs::magnetic::*;
+    use atomecs::shapes::*;
+    use atomecs::sim_region::*;
+
+    atomecs::velocity_verlet_integrate_position_kernel!();
+    atomecs::velocity_verlet_integrate_velocity_kernel!();
+    atomecs::apply_gravitational_forces_kernel!();
+    atomecs::calculate_magnetic_field_magnitude_kernel!();
+    atomecs::calculate_magnetic_field_magnitude_gradient_kernel!();
+    atomecs::apply_magnetic_forces_kernel!();
+    atomecs::sample_magnetic_grids_kernel!();
+    atomecs::apply_dipole_force_system_kernel!();
+    atomecs::calculate_doppler_shift_kernel!();
+    // Their type parameter only chooses lasers, which the CPU does.
+    atomecs::sample_laser_intensities_kernel!();
+    atomecs::sample_gaussian_laser_intensity_gradient_kernel!();
+    // Built-in fields know their gradient, so need no step. Each use of a macro needs a module of its own.
+    pub mod quadrupole_3d {
+        use super::*;
+        atomecs::calculate_field_contributions_kernel!(QuadrupoleField3D, 0);
+    }
+    pub mod quadrupole_2d {
+        use super::*;
+        atomecs::calculate_field_contributions_kernel!(QuadrupoleField2D, 0);
+    }
+    pub mod uniform {
+        use super::*;
+        atomecs::calculate_field_contributions_kernel!(UniformMagneticField, 0);
+    }
+    pub mod clear_force {
+        use super::*;
+        atomecs::clear_values_kernel!(Force);
+    }
+    pub mod clear_magnetic_field_sampler {
+        use super::*;
+        atomecs::clear_values_kernel!(MagneticFieldSampler);
+    }
+    atomecs::request_removal_outside_region_kernel!();
+    pub mod clear_region_test {
+        use super::*;
+        atomecs::clear_values_kernel!(RegionTest);
+    }
+    pub mod region_sphere {
+        use super::*;
+        atomecs::perform_region_tests_kernel!(Sphere);
+    }
+    pub mod region_cuboid {
+        use super::*;
+        atomecs::perform_region_tests_kernel!(Cuboid);
+    }
+    pub mod region_cylinder {
+        use super::*;
+        atomecs::perform_region_tests_kernel!(Cylinder);
+    }
+}
+
+use atomecs::species::*;
+atomecs::transition_kernels!(strontium88_461, Strontium88_461);
+atomecs::transition_kernels!(rubidium87_780d2, Rubidium87_780D2);
+atomecs::transition_kernels!(strontium88_689, Strontium88_689);
