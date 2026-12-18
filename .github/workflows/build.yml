@@ -5,6 +5,8 @@ on:
     branches: [ master ]
   pull_request:
     branches: [ master ]
+  # Lets CI be run by hand, on any branch, from the Actions tab.
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
