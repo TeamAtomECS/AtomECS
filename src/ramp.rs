@@ -8,20 +8,31 @@
 //!
 //! Only components which implement the `Lerp` trait can be ramped.
 //! You can either explicitly implement this trait for your types, or use `[#derive(Clone,Lerp)]`.
+//!
+//! ```
+//! use atomecs::ramp::Lerp;
+//!
+//! #[derive(Clone, Lerp)]
+//! struct Detuning {
+//!     megahertz: f64,
+//! }
+//! let half = Detuning { megahertz: 0.0 }.lerp(&Detuning { megahertz: 4.0 }, 0.5);
+//! assert_eq!(half.megahertz, 2.0);
+//! ```
 //! The derive implementation is crude, and assumes:
 //!   * The struct implements `Clone`.
 //!   * The fields can all be multiplied by an f64 and added (eg `f64` and `Vector3<f64>` types).
 
-use specs::prelude::*;
+use bevy::prelude::*;
+use bevy::ecs::component::Mutable;
 
-use crate::integrator::{Step, Timestep};
+use crate::integrator::{AtomECSBatchStrategy, Step, Timestep};
+use crate::magnetic::top::rotate_uniform_fields;
+use crate::schedule::{configure_simulation_sets, SimulationSet};
+pub use atomecs_kernels::ramp::Lerp;
 use std::marker::PhantomData;
 
-pub trait Lerp<T> {
-    /// Linearly interpolates from self to b by the given amount (in range 0 to 1).
-    fn lerp(&self, b: &T, amount: f64) -> Self;
-}
-
+#[derive(Component)]
 pub struct Ramp<T>
 where
     T: Lerp<T> + Component + Clone,
@@ -62,72 +73,67 @@ where
     }
 
     pub fn new(keyframes: Vec<(f64, T)>) -> Self {
-        Ramp {
-            keyframes,
-            prev: 0,
-        }
+        Ramp { keyframes, prev: 0 }
     }
 }
 
-impl<T> Component for Ramp<T>
+fn apply_ramp<T>(
+    mut query: Query<(&mut T, &mut Ramp<T>)>,
+    batch_strategy: Res<AtomECSBatchStrategy>,
+    timestep: Res<Timestep>,
+    step: Res<Step>,
+) where
+    T: Lerp<T> + Component<Mutability = Mutable> + Sync + Send + Clone,
+{
+    let current_time = step.n as f64 * timestep.delta;
+    query
+        .par_iter_mut()
+        .batching_strategy(batch_strategy.0.clone())
+        .for_each(|(mut comp, mut ramp)| {
+            comp.clone_from(&ramp.get_value(current_time));
+        });
+}
+
+/// Implements ramping of a given component type.
+pub struct RampPlugin<T>
+where
+    T: Lerp<T> + Component + Clone,
+{
+    phantom: PhantomData<T>,
+}
+impl<T> Default for RampPlugin<T>
 where
     T: Lerp<T> + Component + Sync + Send + Clone,
-{
-    type Storage = HashMapStorage<Self>;
-}
-
-pub struct RampUpdateSystem<T>
-where
-    T: Component,
-    T: Lerp<T>,
-{
-    ramped: PhantomData<T>,
-}
-
-impl<T> Default for RampUpdateSystem<T>
-where
-    T: Component,
-    T: Lerp<T>,
 {
     fn default() -> Self {
         Self {
-            ramped: PhantomData,
+            phantom: PhantomData,
         }
     }
 }
 
-impl<'a, T> System<'a> for RampUpdateSystem<T>
+impl<T> Plugin for RampPlugin<T>
 where
-    T: Lerp<T> + Component + Sync + Send + Clone,
+    T: Lerp<T> + Component<Mutability = Mutable> + Clone,
 {
-    type SystemData = (
-        WriteStorage<'a, T>,
-        WriteStorage<'a, Ramp<T>>,
-        ReadExpect<'a, Timestep>,
-        ReadExpect<'a, Step>,
-    );
-
-    fn run(&mut self, (mut comps, mut ramps, timestep, step): Self::SystemData) {
-        let current_time = step.n as f64 * timestep.delta;
-
-        for (ramp, comp) in (&mut ramps, &mut comps).join() {
-            comp.clone_from(&ramp.get_value(current_time));
-        }
+    fn build(&self, app: &mut App) {
+        configure_simulation_sets(app);
+        app.add_systems(
+            Update,
+            apply_ramp::<T>
+                .in_set(SimulationSet::Ramp)
+                // The parameters of the rotation may themselves be ramped.
+                .before(rotate_uniform_fields),
+        );
     }
 }
 
 pub mod tests {
     use super::*;
-    extern crate specs;
-    use specs::{Component, HashMapStorage};
 
-    #[derive(Clone, Lerp)]
+    #[derive(Clone, Lerp, Component)]
     struct ALerpComp {
         value: f64,
-    }
-
-    impl Component for ALerpComp {
-        type Storage = HashMapStorage<Self>;
     }
 
     #[test]
@@ -137,7 +143,8 @@ pub mod tests {
         let frames = vec![
             (0.0, ALerpComp { value: 0.0 }),
             (1.0, ALerpComp { value: 1.0 }),
-            (2.0, ALerpComp { value: 0.0 })];
+            (2.0, ALerpComp { value: 0.0 }),
+        ];
         let mut ramp = Ramp {
             prev: 0,
             keyframes: frames,
@@ -171,46 +178,37 @@ pub mod tests {
 
     #[test]
     fn test_ramp_system() {
-        use crate::integrator::VelocityVerletIntegratePositionSystem;
         use assert_approx_eq::assert_approx_eq;
-        use specs::{Builder, DispatcherBuilder, ReadStorage, World};
 
-        let mut test_world = World::new();
-        let mut dispatcher = DispatcherBuilder::new()
-            .with(VelocityVerletIntegratePositionSystem, "integrator", &[])
-            .with(
-                RampUpdateSystem::<ALerpComp>::default(),
-                "update_lerp_comp",
-                &["integrator"],
-            )
-            .build();
-        dispatcher.setup(&mut test_world);
+        let mut app = App::new();
+        app.add_plugins(RampPlugin::<ALerpComp>::default());
+        app.add_plugins(crate::integrator::IntegrationPlugin);
 
         let frames = vec![
             (0.0, ALerpComp { value: 0.0 }),
-            (1.0, ALerpComp { value: 1.0 })];
+            (1.0, ALerpComp { value: 1.0 }),
+        ];
         let ramp = Ramp {
             prev: 0,
             keyframes: frames,
         };
 
-        let test_entity = test_world
-            .create_entity()
-            .with(ALerpComp { value: 0.0 })
-            .with(ramp)
-            .build();
+        let test_entity = app.world_mut().spawn(ALerpComp { value: 0.0 }).insert(ramp).id();
 
         let dt = 0.1;
-        test_world.insert(Timestep { delta: dt });
-        test_world.insert(Step { n: 0 });
+        app.world_mut().insert_resource(Timestep { delta: dt });
+        app.world_mut().insert_resource(Step { n: 0 });
 
         // Perform dispatcher loop to ramp components.
         for i in 1..10 {
-            dispatcher.dispatch(&test_world);
+            app.update();
 
-            let comps: ReadStorage<ALerpComp> = test_world.system_data();
             assert_approx_eq!(
-                comps.get(test_entity).expect("Entity not found").value,
+                app.world()
+                    .entity(test_entity)
+                    .get::<ALerpComp>()
+                    .expect("could not get component.")
+                    .value,
                 i as f64 * dt,
                 std::f64::EPSILON
             );

@@ -5,6 +5,8 @@ on:
     branches: [ master ]
   pull_request:
     branches: [ master ]
+  # Lets CI be run by hand, on any branch, from the Actions tab.
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -13,12 +15,8 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v2
+    - uses: actions/checkout@v4
     - name: Install toolchain
-      uses: actions-rs/toolchain@v1
-      with:
-          toolchain: stable
-          profile: minimal
-          override: true
+      uses: dtolnay/rust-toolchain@stable
     - name: Build
       run: cargo build
