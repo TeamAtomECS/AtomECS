@@ -1,84 +1,86 @@
 //! Systems and Components used to delete atoms from the simulation.
 //!
-//! Atoms that leave a region defined by the [SimulationBounds](struct.SimulationBounds.html)
-//! world resource will be deleted by the [DestroyOutOfBoundAtomsSystem](struct.DestroyOutOfBoundAtomsSystem.html).
 //! Removing atoms that will not be of interest for further simulation (eg, those that escape the trapping region)
-//! ensures that CPU time will not be wasted simulating them.
-extern crate specs;
-use specs::prelude::*;
+//! ensures that time will not be wasted simulating them.
+//!
+//! To remove an atom, raise its [RemovalRequested] flag, from a `#[per_atom]` function or any system. This works on
+//! both the CPU and the GPU. On the CPU, [DestroyAtomsPlugin] then marks the atom [ToBeDestroyed] early in
+//! [SimulationSet::Cleanup], and removes it. A CPU system that already uses `Commands` may insert [ToBeDestroyed]
+//! directly instead; it has the same effect.
+//!
+//! On the GPU, an atom whose flag a kernel raises is left out of every later kernel at once, but its entity is
+//! despawned later, so that the CPU need not wait for the GPU in every step: before the next CPU system that looks at
+//! atoms, at [sync](crate::gpu::sync), and every few steps, as `GpuSyncConfiguration` says, so that new atoms can take
+//! its entity. No system that looks at atoms sees it. The flag is never raised on the CPU, and the atom is not marked
+//! [ToBeDestroyed].
 
-use crate::{simulation::Plugin, integrator::{INTEGRATE_POSITION_SYSTEM_NAME}};
+use crate::atom::Atom;
+use crate::flag::{mark_raised_flags, FlagComponentPairing};
+use crate::schedule::{configure_simulation_sets, SimulationSet};
+pub use atomecs_kernels::destructor::*;
+use bevy::prelude::*;
 
-/// A system that deletes entities which have been marked for destruction using the [ToBeDestroyed](struct.ToBeDestroyed.html) component.
-pub struct DeleteToBeDestroyedEntitiesSystem;
-impl<'a> System<'a> for DeleteToBeDestroyedEntitiesSystem {
-    type SystemData = (Entities<'a>, ReadStorage<'a, ToBeDestroyed>);
-
-    fn run(&mut self, (ents, des): Self::SystemData) {
-        for (entity, _) in (&ents, &des).join() {
-            ents.delete(entity).expect("Could not delete entity");
-        }
-    }
+/// A system that deletes entities which have been marked for destruction using the [ToBeDestroyed] component.
+fn delete_to_be_destroyed_entities(
+    query: Query<Entity, With<ToBeDestroyed>>,
+    mut commands: Commands,
+) {
+    query.into_iter().for_each(|entity| {
+        // The atom may also have left the simulation region, and be despawned already.
+        commands.entity(entity).try_despawn();
+    });
 }
 
-/// This plugin implements removal of atoms marked as `ToBeDestroyed`.
-/// 
+/// Removes atoms from the simulation, in [SimulationSet::Cleanup]. It is the only part of AtomECS that does: other
+/// plugins, such as [SimulationRegionPlugin](crate::sim_region::SimulationRegionPlugin), ask for atoms to be removed
+/// through [RemovalRequested], and need this plugin.
+///
 /// See also [crate::destructor].
 pub struct DestroyAtomsPlugin;
 impl Plugin for DestroyAtomsPlugin {
-    fn build(&self, builder: &mut crate::simulation::SimulationBuilder) {
-        builder.dispatcher_builder.add(
-            DeleteToBeDestroyedEntitiesSystem,
-            "",
-            &[INTEGRATE_POSITION_SYSTEM_NAME],
+    fn build(&self, app: &mut App) {
+        configure_simulation_sets(app);
+        app.add_plugins(FlagComponentPairing::<ToBeDestroyed, RemovalRequested>::default());
+        app.add_systems(
+            Update,
+            delete_to_be_destroyed_entities
+                .in_set(SimulationSet::Cleanup)
+                .after(mark_raised_flags::<ToBeDestroyed, RemovalRequested>),
         );
-    }
-    fn deps(&self) -> Vec::<Box<dyn Plugin>> {
-        Vec::new()
+        app.register_required_components::<Atom, RemovalRequested>();
     }
 }
 
-/// [Component](struct.Component.html) that marks an entity to be removed from the simulation by the [DestroyOutOfBoundAtomsSystem](struct.DestroyOutOfBoundAtomsSystem.html).
+/// Marks an entity to be removed from the simulation by [DestroyAtomsPlugin].
 ///
-/// Note that the entity will not be removed instantly once the component is added, as it requires a call to `world.maintain`.
-/// The entity will typically persist for the remainder of the frame.
-#[derive(Default)]
+/// The entity is removed in [SimulationSet::Cleanup]: to remove it in the same step, add this component before then.
+/// On the CPU, atoms whose [RemovalRequested] flag is raised are given it early in [SimulationSet::Cleanup]. On the
+/// GPU they are removed without it: see [crate::destructor].
+#[derive(Default, Component)]
+#[component(storage = "SparseSet")]
 pub struct ToBeDestroyed;
-impl Component for ToBeDestroyed {
-    type Storage = NullStorage<Self>;
-}
 
 pub mod tests {
     // These imports are actually needed! The compiler is getting confused and warning they are not.
     #[allow(unused_imports)]
     use super::*;
-    extern crate specs;
-    #[allow(unused_imports)]
-    use specs::{Builder, Entity, RunNow, World};
-    extern crate nalgebra;
+
     #[allow(unused_imports)]
     use crate::atom::Position;
-    #[allow(unused_imports)]
-    use nalgebra::Vector3;
 
     #[test]
     fn test_to_be_destroyed_system() {
-        let mut test_world = World::new();
-        test_world.register::<ToBeDestroyed>();
-        test_world.register::<Position>();
-        let test_entity1 = test_world.create_entity().with(Position::new()).build();
-        let test_entity2 = test_world
-            .create_entity()
-            .with(Position::new())
-            .with(ToBeDestroyed)
-            .build();
+        let mut app = App::new();
+        app.add_plugins(DestroyAtomsPlugin);
 
-        let mut system = DeleteToBeDestroyedEntitiesSystem;
-        system.run_now(&test_world);
-        test_world.maintain();
-
-        let positions = test_world.read_storage::<Position>();
-        assert!(positions.get(test_entity1).is_some());
-        assert!(positions.get(test_entity2).is_none());
+        let test_entity1 = app.world_mut().spawn(Position::default()).id();
+        let test_entity2 = app
+            .world_mut()
+            .spawn(Position::default())
+            .insert(ToBeDestroyed)
+            .id();
+        app.update();
+        assert!(app.world().get_entity(test_entity1).is_ok());
+        assert!(app.world().get_entity(test_entity2).is_err());
     }
 }

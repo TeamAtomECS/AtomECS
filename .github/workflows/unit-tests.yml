@@ -5,6 +5,8 @@ on:
     branches: [ master ]
   pull_request:
     branches: [ master ]
+  # Lets CI be run by hand, on any branch, from the Actions tab.
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -13,12 +15,43 @@ jobs:
   run-tests:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v2
+    - uses: actions/checkout@v4
     - name: Install toolchain
-      uses: actions-rs/toolchain@v1
-      with:
-          toolchain: stable
-          profile: minimal
-          override: true
+      uses: dtolnay/rust-toolchain@stable
     - name: Run tests
       run: cargo test --verbose
+
+  # The GPU backend, run on llvmpipe, Mesa's software Vulkan driver, as runners have no GPU. Its tests compare the GPU
+  # with the CPU.
+  run-gpu-tests:
+    runs-on: ubuntu-latest
+    env:
+      # llvmpipe is a CPU adapter, which AtomECS uses only when asked.
+      ATOMECS_GPU: llvmpipe
+      # The version that `atomecs_build::CARGO_GPU_VERSION` names
+      CARGO_GPU_VERSION: 0.11.0
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install toolchain
+      uses: dtolnay/rust-toolchain@stable
+    - name: Install llvmpipe
+      run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libvulkan1 vulkan-tools
+    - name: Show the Vulkan adapters
+      run: vulkaninfo --summary
+    # cargo-gpu, the compiler it fetches for rust-gpu, and the rust-gpu code generator it builds take several minutes
+    # to make, so they are kept between runs.
+    - name: Cache cargo-gpu and rust-gpu
+      id: cache-rust-gpu
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/bin/cargo-gpu
+          ~/.rustup/toolchains/nightly-*
+          ~/.cache/rust-gpu
+        key: rust-gpu-${{ runner.os }}-cargo-gpu-${{ env.CARGO_GPU_VERSION }}-${{ hashFiles('kernels/shaders/Cargo.lock') }}
+    - name: Install cargo-gpu
+      if: steps.cache-rust-gpu.outputs.cache-hit != 'true'
+      run: cargo install cargo-gpu --version ${{ env.CARGO_GPU_VERSION }} --locked
+    # One test at a time, as on llvmpipe in development
+    - name: Run tests with the GPU backend
+      run: cargo test --verbose --features gpu -- --test-threads=1

@@ -1,311 +1,249 @@
 //! A module that implements systems and components for calculating optical scattering forces in AtomECS.
 
+use crate::clear::clear_values;
+use crate::laser::{index::LaserIndex, LaserPlugin};
+use crate::per_atom::{others_changed, reset_linked};
+use crate::schedule::{configure_simulation_sets, SimulationSet};
+pub use atomecs_kernels::laser_cooling::*;
+use bevy::prelude::*;
 use std::marker::PhantomData;
 
-use crate::laser::LaserPlugin;
-use crate::{constant, simulation::Plugin};
-use crate::initiate::NewlyCreated;
-use crate::integrator::INTEGRATE_POSITION_SYSTEM_NAME;
-use crate::laser::index::LaserIndex;
-use crate::ramp::Lerp;
-use serde::{Deserialize, Serialize};
-use specs::prelude::*;
-use transition::AtomicTransition;
+use doppler::{DopplerShiftSampler, DopplerShiftSamplers};
+use force::EmissionForceOption;
+use photons_scattered::{
+    ActualPhotonsScattered, ActualPhotonsScatteredVector, ExpectedPhotonsScattered,
+    ExpectedPhotonsScatteredVector, ScatteringFluctuationsOption, TotalActualPhotonsScattered,
+    TotalPhotonsScattered,
+};
+use rate::{RateCoefficient, RateCoefficients, TotalRateCoefficient};
+use sampler::{LaserDetuningSampler, LaserDetuningSamplers};
+use transition::{TransitionComponent, TransitionStatus};
+use twolevel::TwoLevelPopulation;
+use zeeman::ZeemanShiftSampler;
 
-use self::transition::TransitionComponent;
-
-pub mod doppler;
-pub mod force;
-pub mod photons_scattered;
-pub mod rate;
 pub mod repump;
-pub mod sampler;
-pub mod twolevel;
-pub mod transition;
-pub mod zeeman;
 
-/// A component representing light properties used for laser cooling.
+/// Attaches components required for laser calculations to laser beams with a [CoolingLight] component.
+pub fn attach_components_to_cooling_lasers(
+    requires_query: Query<
+        Entity,
+        (
+            With<CoolingLight>,
+            Without<crate::laser::RequiresIntensityCalculation>,
+        ),
+    >,
+    index_query: Query<Entity, (With<CoolingLight>, Without<crate::laser::index::LaserIndex>)>,
+    mut commands: Commands,
+) {
+    for e in requires_query.iter() {
+        commands
+            .entity(e)
+            .insert(crate::laser::RequiresIntensityCalculation);
+    }
+    for e in index_query.iter() {
+        commands
+            .entity(e)
+            .insert(crate::laser::index::LaserIndex::default());
+    }
+}
+
+/// Makes atoms of the species `T` carry the components used to calculate the scattering force on them.
 ///
-/// Currently only holds the information about polarization and wavelength
-/// and works as a marker for all laser cooling processes. This will be
-/// split into different components in a future version.
-#[derive(Deserialize, Serialize, Clone, Copy)]
-pub struct CoolingLight {
-    /// Polarisation of the laser light, 1 for +, -1 for -,
-    ///
-    /// Note that the polarization is defined by the quantization vector (e.g. magnetic field)
-    /// and not (always) in direction of the wavevector. Look at the given examples of 3D-MOT
-    /// simulations to see a working example if unsure.
-    ///
-    /// Currently this is an integer value since every partial polarization can be expressed
-    /// as a superposition of fully polarized beams. It  is possible that this will be
-    /// changed to a non-integer value in the future.
-    pub polarization: i32,
-
-    /// wavelength of the laser light, in SI units of m.
-    pub wavelength: f64,
+/// Bevy adds required components when an atom gets `T`, unless it already has them, so an atom may be created with
+/// its transition already disabled.
+fn require_components_for_species<T, const N: usize>(app: &mut App)
+where
+    T: TransitionComponent,
+{
+    app.register_required_components::<T, DopplerShiftSamplers<N>>();
+    app.register_required_components::<T, ZeemanShiftSampler<T>>();
+    app.register_required_components::<T, LaserDetuningSamplers<T, N>>();
+    app.register_required_components::<T, RateCoefficients<T, N>>();
+    app.register_required_components::<T, TotalRateCoefficient<T>>();
+    app.register_required_components::<T, TwoLevelPopulation<T>>();
+    app.register_required_components::<T, TotalPhotonsScattered<T>>();
+    app.register_required_components::<T, ExpectedPhotonsScatteredVector<T, N>>();
+    app.register_required_components::<T, ActualPhotonsScatteredVector<T, N>>();
+    app.register_required_components::<T, TotalActualPhotonsScattered<T>>();
+    app.register_required_components::<T, TransitionStatus<T>>();
 }
 
-impl Lerp<CoolingLight> for CoolingLight {
-    fn lerp(&self, b: &CoolingLight, amount: f64) -> Self {
-        CoolingLight {
-            polarization: self.polarization,
-            wavelength: self.wavelength - (self.wavelength - b.wavelength) * amount,
-        }
-    }
+#[derive(PartialEq, Clone, Hash, Debug, Eq, SystemSet)]
+pub enum LaserCoolingSystemsSet {
+    Set,
+    DetuningRequirements,
+    TwoLevelPopulationRequirements,
 }
 
-impl CoolingLight {
-    /// Frequency of the cooling light in units of Hz
-    pub fn frequency(&self) -> f64 {
-        constant::C / self.wavelength
-    }
-
-    /// Wavenumber of the cooling light, in units of 2pi inverse metres.
-    pub fn wavenumber(&self) -> f64 {
-        2.0 * constant::PI / self.wavelength
-    }
-
-    /// Creates a `CoolingLight` component from the desired atomic species.
-    ///
-    /// # Arguments
-    ///
-    /// * `<T>`: The atomic transition to take the base wavelength from.
-    ///
-    /// * `detuning`: Detuning of the laser from transition in units of MHz
-    ///
-    /// * `polarization`: Polarization of the cooling beam.
-    pub fn for_transition<T>(detuning: f64, polarization: i32) -> Self where T : AtomicTransition {
-        let freq = T::frequency() + detuning * 1.0e6;
-        CoolingLight {
-            wavelength: constant::C / freq,
-            polarization,
-        }
-    }
-}
-impl Component for CoolingLight {
-    type Storage = HashMapStorage<Self>;
-}
-
-/// A system which attaches components required for optical scattering force calculation to newly created atoms.
-///
-/// They are recognized as newly created if they are associated with
-/// the `NewlyCreated` component.
-#[derive(Default)]
-pub struct AttachLaserCoolingComponentsToNewlyCreatedAtomsSystem<T, const N: usize>(PhantomData<T>) where T : TransitionComponent;
-
-impl<'a, T, const N: usize> System<'a> for AttachLaserCoolingComponentsToNewlyCreatedAtomsSystem<T, N> where T : TransitionComponent {
-    type SystemData = (
-        Entities<'a>,
-        ReadStorage<'a, NewlyCreated>,
-        Read<'a, LazyUpdate>,
-    );
-
-    fn run(&mut self, (ent, newly_created, updater): Self::SystemData) {
-        for (ent, _) in (&ent, &newly_created).join() {
-            updater.insert(
-                ent,
-                doppler::DopplerShiftSamplers {
-                    contents: [doppler::DopplerShiftSampler::default(); N],
-                },
-            );
-            updater.insert(
-                ent,
-                sampler::LaserDetuningSamplers::<T,N> {
-                    contents: [sampler::LaserDetuningSampler::default(); N],
-                },
-            );
-            updater.insert(
-                ent,
-                rate::RateCoefficients {
-                    contents: [rate::RateCoefficient::<T>::default(); N],
-                },
-            );
-            updater.insert(ent, twolevel::TwoLevelPopulation::<T>::default());
-            updater.insert(ent, photons_scattered::TotalPhotonsScattered::<T>::default());
-            updater.insert(
-                ent,
-                photons_scattered::ExpectedPhotonsScatteredVector::<T,N> {
-                    contents: [photons_scattered::ExpectedPhotonsScattered::default(); N],
-                },
-            );
-            updater.insert(
-                ent,
-                photons_scattered::ActualPhotonsScatteredVector::<T,N> {
-                    contents: [photons_scattered::ActualPhotonsScattered::default(); N],
-                },
-            );
-        }
-    }
-}
-
-/// A system that attaches `LaserIndex` components to entities which have `CoolingLight` but no index.
-pub struct AttachIndexToCoolingLightSystem;
-impl<'a> System<'a> for AttachIndexToCoolingLightSystem {
-    type SystemData = (
-        Entities<'a>,
-        ReadStorage<'a, CoolingLight>,
-        ReadStorage<'a, LaserIndex>,
-        Read<'a, LazyUpdate>,
-    );
-
-    fn run(&mut self, (ent, cooling_light, cooling_light_index, updater): Self::SystemData) {
-        for (ent, _, _) in (&ent, &cooling_light, !&cooling_light_index).join() {
-            updater.insert(ent, LaserIndex::default());
-        }
-    }
+/// Systems which run once for each cooled species.
+#[derive(PartialEq, Clone, Hash, Debug, Eq, SystemSet)]
+enum SpeciesSet {
+    DopplerShifts,
+    Forces,
 }
 
 /// This plugin performs simulations of laser cooling using a two-level rate equation approach.
-/// 
+///
 /// For more information see [crate::laser_cooling].
-/// 
+///
 /// # Generic Arguments
-/// 
+///
 /// * `T`: The laser cooling transition to solve the two-level system for.
-/// 
+///
 /// * `N`: The maximum number of laser beams (must match the `LaserPlugin`).
 #[derive(Default)]
-pub struct LaserCoolingPlugin<T, const N : usize>(PhantomData<T>) where T : TransitionComponent;
-impl<T, const N : usize> Plugin for LaserCoolingPlugin<T, N> where T : TransitionComponent {
-    fn build(&self, builder: &mut crate::simulation::SimulationBuilder) {
-        add_systems_to_dispatch::<T, N>(&mut builder.dispatcher_builder, &[]);
-    }
+pub struct LaserCoolingPlugin<T, const N: usize>(PhantomData<T>)
+where
+    T: TransitionComponent;
+impl<T, const N: usize> Plugin for LaserCoolingPlugin<T, N>
+where
+    T: TransitionComponent,
+{
+    fn build(&self, app: &mut App) {
+        if !app.is_plugin_added::<LaserPlugin<N>>() {
+            panic!("This plugin requires a LaserPlugin<N> to be added to the app first.");
+        }
+        configure_simulation_sets(app);
+        app.configure_sets(
+            Update,
+            (
+                // Each species adds these systems again, and they write the same values every time.
+                SpeciesSet::DopplerShifts.ambiguous_with(SpeciesSet::DopplerShifts),
+                // An atom has only one species, so the order in which species add forces is irrelevant.
+                SpeciesSet::Forces.ambiguous_with(SpeciesSet::Forces),
+            ),
+        );
+        require_components_for_species::<T, N>(app);
+        // Configure cooling lasers in `Initialise`, so they carry `RequiresIntensityCalculation` and
+        // `LaserIndex` before the systems that sample laser intensity read them.
+        app.add_systems(
+            Update,
+            attach_components_to_cooling_lasers.in_set(SimulationSet::Initialise),
+        );
+        app.add_systems(
+            Update,
+            (
+                (
+                    reset_linked::<DopplerShiftSampler, N>
+                        .run_if(others_changed::<LaserIndex, CoolingLight>),
+                    doppler::calculate_doppler_shift::<N>,
+                )
+                    .chain()
+                    .in_set(SimulationSet::SampleLasers)
+                    .in_set(SpeciesSet::DopplerShifts)
+                    .in_set(LaserCoolingSystemsSet::DetuningRequirements)
+                    .after(crate::laser::LaserSystemsSet::IndexLasers),
+                (
+                    clear_values::<zeeman::ZeemanShiftSampler<T>>,
+                    zeeman::calculate_zeeman_shift::<T>,
+                )
+                    .chain()
+                    .in_set(SimulationSet::SampleFields)
+                    .in_set(LaserCoolingSystemsSet::DetuningRequirements)
+                    .after(crate::magnetic::calculate_magnetic_field_magnitude_gradient),
+                (
+                    (
+                        reset_linked::<LaserDetuningSampler<T>, N>,
+                        reset_linked::<RateCoefficient<T>, N>,
+                        reset_linked::<ExpectedPhotonsScattered<T>, N>,
+                        reset_linked::<ActualPhotonsScattered<T>, N>,
+                    )
+                        .run_if(others_changed::<LaserIndex, CoolingLight>),
+                    sampler::calculate_laser_detunings::<T>,
+                    sampler::calculate_laser_detuning::<N, T>,
+                    rate::calculate_rate_coefficients::<N, T>
+                        .in_set(LaserCoolingSystemsSet::TwoLevelPopulationRequirements),
+                    clear_values::<rate::TotalRateCoefficient<T>>,
+                    rate::add_to_total_rate::<N, T>,
+                    clear_values::<twolevel::TwoLevelPopulation<T>>,
+                    twolevel::calculate_two_level_population::<T>,
+                    clear_values::<photons_scattered::TotalPhotonsScattered<T>>,
+                    photons_scattered::calculate_mean_total_photons_scattered::<T>,
+                    photons_scattered::calculate_expected_photons_scattered::<N, T>,
+                    photons_scattered::calculate_actual_photons_scattered::<N, T>,
+                    clear_values::<photons_scattered::TotalActualPhotonsScattered<T>>,
+                    photons_scattered::add_to_total_actual_photons::<N, T>,
+                )
+                    .chain()
+                    .in_set(SimulationSet::Scatter),
+                (
+                    force::calculate_absorption_forces::<N, T>,
+                    force::calculate_emission_forces::<T>
+                        .run_if(resource_exists::<EmissionForceOption>),
+                )
+                    .chain()
+                    .in_set(SimulationSet::Forces)
+                    .in_set(SpeciesSet::Forces)
+                    .after(SimulationSet::Scatter)
+                    // Add forces in a fixed order, so that rounding is reproducible.
+                    .after(crate::gravity::apply_gravitational_forces)
+                    .after(crate::magnetic::force::apply_magnetic_forces)
+                    .after(crate::dipole::force::apply_dipole_force_system::<N>),
+            )
+                .in_set(LaserCoolingSystemsSet::Set),
+        );
 
-    fn deps(&self) -> Vec::<Box<dyn Plugin>> {
-        vec![Box::new(LaserPlugin::<{N}>)]
+        app.world_mut()
+            .init_resource::<ScatteringFluctuationsOption>();
+        // Each cooling laser has a detuning from each transition.
+        app.register_required_components::<CoolingLight, sampler::LaserDetuning<T>>();
     }
-}
-
-/// Adds the systems required by the module to the dispatcher.
-///
-/// #Arguments
-///
-/// `builder`: the dispatch builder to modify
-///
-/// `deps`: any dependencies that must be completed before the systems run.
-fn add_systems_to_dispatch<T, const N: usize>(
-    builder: &mut DispatcherBuilder<'static, 'static>,
-    deps: &[&str],
-)  where T : TransitionComponent {
-    builder.add(
-        AttachLaserCoolingComponentsToNewlyCreatedAtomsSystem::<T, N>::default(),
-        "attach_laser_cooling_components",
-        deps,
-    );
-    builder.add(
-        photons_scattered::InitialiseExpectedPhotonsScatteredVectorSystem::<T, N>::default(),
-        "initialise_expected_photons",
-        deps,
-    );
-    builder.add(
-        rate::InitialiseRateCoefficientsSystem::<T, N>::default(),
-        "initialise_rate_coefficients",
-        deps,
-    );
-    builder.add(
-        doppler::CalculateDopplerShiftSystem::<N>,
-        "calculate_doppler_shift",
-        &["index_lasers"],
-    );
-    builder.add(
-        zeeman::CalculateZeemanShiftSystem::<T>::default(),
-        "zeeman_shift",
-        &["magnetics_magnitude"],
-    );
-    builder.add(
-        sampler::CalculateLaserDetuningSystem::<T, N>::default(),
-        "calculate_laser_detuning",
-        &["calculate_doppler_shift", "zeeman_shift", "index_lasers"],
-    );
-    builder.add(
-        rate::CalculateRateCoefficientsSystem::<T, N>::default(),
-        "calculate_rate_coefficients",
-        &["calculate_laser_detuning", "initialise_rate_coefficients"],
-    );
-    builder.add(
-        twolevel::CalculateTwoLevelPopulationSystem::<T, N>::default(),
-        "calculate_twolevel",
-        &["calculate_rate_coefficients", "fill_laser_sampler_masks"],
-    );
-    builder.add(
-        photons_scattered::CalculateMeanTotalPhotonsScatteredSystem::<T>::default(),
-        "calculate_total_photons",
-        &["calculate_twolevel"],
-    );
-    builder.add(
-        photons_scattered::CalculateExpectedPhotonsScatteredSystem::<T, N>::default(),
-        "calculate_expected_photons",
-        &[
-            "calculate_total_photons",
-            "fill_laser_sampler_masks",
-            "initialise_expected_photons",
-        ],
-    );
-    builder.add(
-        photons_scattered::CalculateActualPhotonsScatteredSystem::<T,N>::default(),
-        "calculate_actual_photons",
-        &["calculate_expected_photons"],
-    );
-    builder.add(
-        force::CalculateAbsorptionForcesSystem::<T, N>::default(),
-        "calculate_absorption_forces",
-        &["calculate_actual_photons", INTEGRATE_POSITION_SYSTEM_NAME],
-    );
-    builder.add(
-        repump::RepumpSystem::<T>::default(),
-        "repump",
-        &["calculate_absorption_forces"],
-    );
-    builder.add(
-        force::ApplyEmissionForceSystem::<T, N>::default(),
-        "calculate_emission_forces",
-        &[
-            "calculate_absorption_forces",
-            INTEGRATE_POSITION_SYSTEM_NAME,
-        ],
-    );
-    builder.add(
-        zeeman::AttachZeemanShiftSamplersToNewlyCreatedAtomsSystem::<T>::default(),
-        "attach_zeeman_shift_samplers",
-        &[],
-    );
-    builder.add(
-        AttachIndexToCoolingLightSystem,
-        "attach_cooling_index",
-        deps,
-    );
 }
 
 #[cfg(test)]
 pub mod tests {
 
-    use crate::species::Rubidium87_780D2;
+    use crate::{atom::Atom, laser_cooling::transition::AtomicTransition, species::Rubidium87_780D2};
 
     use super::*;
     use assert_approx_eq::assert_approx_eq;
+
     #[test]
     fn test_add_index_component_to_cooling_lights() {
-        let mut test_world = World::new();
-        test_world.register::<LaserIndex>();
-        test_world.register::<CoolingLight>();
+        let mut app = App::new();
 
-        let test_entity = test_world
-            .create_entity()
-            .with(CoolingLight {
+        let test_entity = app
+            .world_mut()
+            .spawn(CoolingLight {
                 polarization: 1,
                 wavelength: 780e-9,
             })
-            .build();
+            .id();
 
-        let mut system = AttachIndexToCoolingLightSystem;
-        system.run_now(&test_world);
-        test_world.maintain();
+        app.add_systems(Update, attach_components_to_cooling_lasers);
+        app.update();
 
-        assert!(test_world
-            .read_storage::<LaserIndex>()
-            .get(test_entity)
-            .is_some());
+        assert!(app.world().entity(test_entity).contains::<LaserIndex>());
+    }
+
+    /// Atoms of a cooled species carry its components as soon as they are made, and keep a transition that was
+    /// disabled when they were made.
+    #[test]
+    fn test_species_requires_components() {
+        use crate::species::Strontium88_461;
+        let mut app = App::new();
+        app.add_plugins(LaserPlugin::<4>);
+        app.add_plugins(LaserCoolingPlugin::<Strontium88_461, 4>::default());
+        let atom = app.world_mut().spawn((Atom, Strontium88_461)).id();
+        let disabled = app
+            .world_mut()
+            .spawn((Atom, Strontium88_461, TransitionStatus::<Strontium88_461>::new(false)))
+            .id();
+        let entity = app.world().entity(atom);
+        assert!(entity.contains::<ZeemanShiftSampler<Strontium88_461>>());
+        assert!(entity.contains::<LaserDetuningSamplers<Strontium88_461, 4>>());
+        assert!(entity.contains::<ActualPhotonsScatteredVector<Strontium88_461, 4>>());
+        assert!(entity.contains::<TotalActualPhotonsScattered<Strontium88_461>>());
+        assert!(entity.get::<TransitionStatus<Strontium88_461>>().unwrap().enabled);
+        assert!(!app
+            .world()
+            .entity(disabled)
+            .get::<TransitionStatus<Strontium88_461>>()
+            .unwrap()
+            .enabled);
+        // Other species are not given them.
+        let other = app.world_mut().spawn((Atom, Rubidium87_780D2)).id();
+        assert!(!app.world().entity(other).contains::<ZeemanShiftSampler<Strontium88_461>>());
     }
 
     #[test]

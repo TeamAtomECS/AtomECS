@@ -1,126 +1,86 @@
 //! Calculation and initialization of laser quantities, eg intensities and indexing.
 
-pub mod frame;
-pub mod gaussian;
-pub mod index;
-pub mod intensity;
-pub mod intensity_gradient;
-pub mod sampler;
+pub use atomecs_kernels::laser::*;
 
-use crate::initiate::NewlyCreated;
-use crate::integrator::INTEGRATE_POSITION_SYSTEM_NAME;
-use crate::simulation::Plugin;
-use specs::prelude::*;
-
-pub const DEFAULT_BEAM_LIMIT: usize = 16;
-
-/// Attaches components used for optical force calculation to newly created atoms.
-///
-/// They are recognized as newly created if they are associated with
-/// the `NewlyCreated` component.
-pub struct AttachLaserComponentsToNewlyCreatedAtomsSystem<const N: usize>;
-
-impl<'a, const N: usize> System<'a> for AttachLaserComponentsToNewlyCreatedAtomsSystem<N> {
-    type SystemData = (
-        Entities<'a>,
-        ReadStorage<'a, NewlyCreated>,
-        Read<'a, LazyUpdate>,
-    );
-
-    fn run(&mut self, (ent, newly_created, updater): Self::SystemData) {
-        for (ent, _) in (&ent, &newly_created).join() {
-            updater.insert(
-                ent,
-                sampler::CoolingLaserSamplerMasks {
-                    contents: [sampler::LaserSamplerMask::default(); N],
-                },
-            );
-            updater.insert(
-                ent,
-                intensity::LaserIntensitySamplers {
-                    contents: [intensity::LaserIntensitySampler::default(); N],
-                },
-            );
-            updater.insert(
-                ent,
-                intensity_gradient::LaserIntensityGradientSamplers {
-                    contents: [intensity_gradient::LaserIntensityGradientSampler::default(); N],
-                },
-            );
-        }
-    }
-}
+use crate::atom::Atom;
+use crate::per_atom::{others_changed, reset_linked};
+use crate::schedule::configure_simulation_sets;
+use bevy::prelude::*;
+use index::LaserIndex;
+use intensity::{LaserIntensitySampler, LaserIntensitySamplers};
+use intensity_gradient::{LaserIntensityGradientSampler, LaserIntensityGradientSamplers};
 
 /// This plugin provides basic functionality for laser beams, such as calculating laser intensity.
-/// 
+///
 /// See [crate::laser] for more information.
-/// 
+///
 /// # Generic Arguments
-/// 
+///
 /// * `N`: The maximum number of laser beams to configure the simulation for.
-pub struct LaserPlugin<const N : usize>;
-impl<const N : usize> Plugin for LaserPlugin<N> {
-    fn build(&self, builder: &mut crate::simulation::SimulationBuilder) {
-        register_components(&mut builder.world);
-        add_systems_to_dispatch::<N>(&mut builder.dispatcher_builder, &[]);
-    }
-
-    fn deps(&self) -> Vec::<Box<dyn Plugin>> {
-        Vec::new()
+pub struct LaserPlugin<const N: usize>;
+impl<const N: usize> Plugin for LaserPlugin<N> {
+    fn build(&self, app: &mut App) {
+        configure_simulation_sets(app);
+        app.add_systems(Update,
+            (
+                index::index_lasers::<N>
+                    .in_set(LaserSystemsSet::SamplersReady)
+                    .in_set(LaserSystemsSet::IndexLasers),
+                reset_linked::<LaserIntensitySampler, N>
+                    .run_if(others_changed::<LaserIndex, RequiresIntensityCalculation>)
+                    .in_set(LaserSystemsSet::SamplersReady)
+                    .after(LaserSystemsSet::IndexLasers),
+                reset_linked::<LaserIntensityGradientSampler, N>
+                    .run_if(others_changed::<LaserIndex, RequiresIntensityGradientCalculation>)
+                    .in_set(LaserSystemsSet::SamplersReady)
+                    .after(LaserSystemsSet::IndexLasers),
+                intensity::sample_laser_intensities::<N, RequiresIntensityCalculation>
+                    .after(LaserSystemsSet::SamplersReady),
+                intensity_gradient::sample_gaussian_laser_intensity_gradient::<
+                    N,
+                    RequiresIntensityGradientCalculation,
+                >
+                    .after(LaserSystemsSet::SamplersReady),
+            )
+                .in_set(LaserSystemsSet::Set),
+        );
+        // Every atom samples the intensity of each beam at its position.
+        app.register_required_components::<Atom, LaserIntensitySamplers<N>>();
+        app.register_required_components::<Atom, LaserIntensityGradientSamplers<N>>();
     }
 }
 
-/// Adds the systems required by the module to the dispatcher.
-///
-/// #Arguments
-///
-/// `builder`: the dispatch builder to modify
-///
-/// `deps`: any dependencies that must be completed before the systems run.
-fn add_systems_to_dispatch<const N: usize>(
-    builder: &mut DispatcherBuilder<'static, 'static>,
-    deps: &[&str],
-) {
-    builder.add(
-        AttachLaserComponentsToNewlyCreatedAtomsSystem::<N>,
-        "attach_laser_components",
-        deps,
-    );
-    builder.add(index::IndexLasersSystem, "index_lasers", deps);
-    builder.add(
-        sampler::InitialiseLaserSamplerMasksSystem::<N>,
-        "initialise_laser_sampler_masks",
-        deps,
-    );
-    builder.add(
-        intensity::InitialiseLaserIntensitySamplersSystem::<N>,
-        "initialise_laser_intensity",
-        deps,
-    );
-    builder.add(
-        sampler::FillLaserSamplerMasksSystem::<N>,
-        "fill_laser_sampler_masks",
-        &["index_lasers", "initialise_laser_sampler_masks"],
-    );
-    builder.add(
-        intensity::SampleLaserIntensitySystem::<N>,
-        "sample_laser_intensity",
-        &[
-            "index_lasers",
-            "initialise_laser_intensity",
-            INTEGRATE_POSITION_SYSTEM_NAME,
-        ],
-    );
-    builder.add(
-        intensity_gradient::SampleGaussianLaserIntensityGradientSystem::<N>,
-        "sample_intensity_gradient",
-        &["index_lasers"],
-    );
+#[derive(PartialEq, Clone, Hash, Debug, Eq, SystemSet)]
+pub enum LaserSystemsSet {
+    Set,
+    SamplersReady,
+    IndexLasers,
 }
 
-/// Registers resources required by magnetics to the ecs world.
-fn register_components(world: &mut World) {
-    world.register::<gaussian::GaussianBeam>();
-    world.register::<gaussian::CircularMask>();
-    world.register::<frame::Frame>();
+pub mod tests {
+    #[allow(unused_imports)]
+    use super::*;
+
+    /// Test atoms carry laser samplers.
+    #[test]
+    fn test_components_added_to_new_atoms() {
+        use crate::{
+            integrator::AtomECSBatchStrategy,
+        };
+        const LASER_SIZE: usize = 4;
+
+        let mut app = App::new();
+        app.insert_resource(AtomECSBatchStrategy::default());
+        app.add_plugins(LaserPlugin::<LASER_SIZE>);
+
+        let test_entity = app.world_mut().spawn(Atom).id();
+        assert!(app
+            .world()
+            .entity(test_entity)
+            .contains::<LaserIntensitySamplers<LASER_SIZE>>());
+        assert!(app
+            .world()
+            .entity(test_entity)
+            .contains::<LaserIntensityGradientSamplers<LASER_SIZE>>());
+    }
 }
